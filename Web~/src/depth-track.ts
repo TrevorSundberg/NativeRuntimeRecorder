@@ -33,6 +33,8 @@ export class DepthTrack {
     this.width = width; this.height = height; this.near = near; this.far = far; this.frames = frames; this.config = config;
     frames.forEach((frame, i) => this.index.set(frame.timestamp, i));
     this.decoder = this.createDecoder();
+    // The opening frames are decoded now and kept: playback starts, and a loop returns, without waiting for them.
+    this.request(0);
   }
 
   /** Whether this browser can decode depth videos (WebCodecs with VP9). */
@@ -88,14 +90,15 @@ export class DepthTrack {
     if (this.closed) return;
     index = Math.max(0, Math.min(this.frames.length - 1, index));
     this.wanted = index;
-    // Keep the wanted frame and those ahead of it.
-    for (const kept of this.planes.keys()) if (kept < index - 1 || kept > index + lookahead + 2) this.planes.delete(kept);
+    // Keep the wanted frame and those ahead of it, and the opening frames.
+    for (const kept of this.planes.keys()) if (kept > lookahead && (kept < index - 1 || kept > index + lookahead + 2)) this.planes.delete(kept);
     if (this.decoder.state === "closed") this.restart();
     let start = this.nextToSend;
     const key = this.keyAtOrBefore(index);
-    const sentEarlier = index < this.nextToSend && !this.planes.has(index) && !this.pending.has(index);
-    // Backwards, or past a keyframe beyond what was sent: decode from that frame's keyframe.
-    if (sentEarlier || key > this.nextToSend) { this.restart(); start = key; }
+    // Back to a frame sent earlier (a seek or a loop; a kept opening frame still needs the decoder back there for the frames
+    // after it), or past a keyframe beyond what was sent: decode from that frame's keyframe.
+    const back = index < this.nextToSend - lookahead - 2 || (index < this.nextToSend && !this.planes.has(index) && !this.pending.has(index));
+    if (back || key > this.nextToSend) { this.restart(); start = key; }
     const end = Math.min(this.frames.length - 1, index + lookahead);
     for (let i = start; i <= end; ++i) {
       const frame = this.frames[i];

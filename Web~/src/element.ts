@@ -68,6 +68,9 @@ export class DepthVideoElement extends HTMLElement {
   private readonly resize = new ResizeObserver(() => this.layout());
   private readonly childObserver = new MutationObserver(() => this.attachVideo());
   private stats = { frames: 0, drawMs: 0 };
+  private depthPending = false;
+  private held = false;
+  private missingSince = 0;
 
   constructor() {
     super();
@@ -89,12 +92,19 @@ export class DepthVideoElement extends HTMLElement {
     if (this.enabled === value) return;
     this.enabled = value;
     this.toggle.setAttribute("aria-pressed", String(value));
+    if (!value) this.release();
+    else if (this.depthPending) this.hold();
     this.dispatchEvent(new Event("depth3dchange"));
     this.wake();
   }
   /** Overrides the pointer and motion: where to turn, -1 to 1 on each axis (+x right, +y up); null returns control to them. */
   get tiltTarget(): [number, number] | null { return this.targetOverride; }
   set tiltTarget(value: [number, number] | null) { this.targetOverride = value; this.wake(); }
+  /**
+   * Playback is held (paused here, resumed when it arrives) because the 3D view lacks the depth it needs: the depth video is
+   * still loading, or the presented frame's depth is still decoding. The element has a `waiting` attribute meanwhile.
+   */
+  get waitingForDepth(): boolean { return this.held; }
   /** The current, smoothed turn. At zero the picture is the video itself. */
   get currentTilt(): [number, number] { return [this.tilt[0], this.tilt[1]]; }
   /** Frames drawn in 3D and the average time to issue each (milliseconds of main-thread work). */
@@ -153,7 +163,7 @@ export class DepthVideoElement extends HTMLElement {
     video.addEventListener("loadedmetadata", this.videoChanged);
     video.addEventListener("emptied", this.videoChanged);
     video.addEventListener("seeked", this.wakeForFrame);
-    video.addEventListener("play", this.wakeForFrame);
+    video.addEventListener("play", this.played);
     this.resize.observe(video);
     this.resize.observe(this);
     this.loadDepth();
@@ -168,7 +178,8 @@ export class DepthVideoElement extends HTMLElement {
     video.removeEventListener("loadedmetadata", this.videoChanged);
     video.removeEventListener("emptied", this.videoChanged);
     video.removeEventListener("seeked", this.wakeForFrame);
-    video.removeEventListener("play", this.wakeForFrame);
+    video.removeEventListener("play", this.played);
+    this.release();
     if (this.videoFrameHandle && "cancelVideoFrameCallback" in video) video.cancelVideoFrameCallback(this.videoFrameHandle);
     this.videoFrameHandle = 0;
     this.resize.disconnect();
@@ -187,6 +198,8 @@ export class DepthVideoElement extends HTMLElement {
 
   private readonly videoChanged = () => { this.uploadedTime = -1; this.colorReady = false; this.loadDepth(); this.layout(); this.wake(); };
   private readonly wakeForFrame = () => this.wake();
+  // Playing before the depth video arrived: wait for it, so the 3D view never starts late or out of step.
+  private readonly played = () => { if (this.depthPending && this.enabled) this.hold(); this.wake(); };
   private readonly fullscreenChanged = () => this.wake();
 
   private depthUrl(): string | null {
@@ -208,22 +221,31 @@ export class DepthVideoElement extends HTMLElement {
     this.loadedFrom = url ?? "";
     if (!url) return;
     const loading = this.loading = new AbortController();
+    this.depthPending = true;
+    if (this.enabled) this.hold();
     DepthTrack.load(url, loading.signal).then(track => {
       if (loading.signal.aborted) { track.close(); return; }
+      this.depthPending = false;
       this.track = track;
       track.onframe = () => this.wake();
       this.depthIndex = -1;
       this.updateToggle();
       this.dispatchEvent(new Event("depthchange"));
+      this.release();
       this.wake();
     }, error => {
-      if (!loading.signal.aborted) console.info("<depth-video>: playing without 3D:", error instanceof Error ? error.message : error);
+      if (loading.signal.aborted) return;
+      this.depthPending = false;
+      this.release();
+      console.info("<depth-video>: playing without 3D:", error instanceof Error ? error.message : error);
     });
   }
 
   private unload(): void {
     this.loading?.abort();
     this.loading = null;
+    this.depthPending = false;
+    this.release();
     this.loadedFrom = "";
     const had = this.track !== null;
     this.track?.close();
@@ -298,8 +320,8 @@ export class DepthVideoElement extends HTMLElement {
       // Less than a quarter of a displayed pixel: straight on.
       turned = Math.max(Math.abs(shift[0]) * picture.width, Math.abs(shift[1]) * picture.height) * Math.abs(1 - this.settings.focus) >= 0.25;
     }
-    if (turned && this.draw(video!, track!, picture!, shift)) this.show(true);
-    else if (!turned) this.show(false);
+    if (turned) this.show(this.draw(video!, track!, picture!, shift));
+    else this.show(false);
     // Keep running while turning, and while turned during playback (new frames).
     if (!settled || (this.active && !video!.paused) || (turned && !this.active)) this.wake();
   };
@@ -320,10 +342,22 @@ export class DepthVideoElement extends HTMLElement {
       renderer.setColor(video, video.videoWidth, video.videoHeight);
       this.uploadedTime = video.currentTime; this.colorReady = true;
     }
-    // Drawn only with the matching depth frame; until it is decoded, the last drawn view stays.
+    // Drawn only with the matching depth frame. Until it is decoded playback is held; a frame behind, the last view stays,
+    // and further (after a seek) the video shows its own picture.
     const index = track.indexAt(this.uploadedTime);
     const plane = track.plane(index);
-    if (!plane) { track.request(index); return this.active; }
+    if (!plane) {
+      track.request(index);
+      // A frame after the one drawn keeps that view (whole, a frame behind) for a moment before playback is held; anything
+      // else shows the video's own picture, held until its depth is ready.
+      const next = this.active && this.depthIndex >= 0 && index >= this.depthIndex && index - this.depthIndex <= 1;
+      const now = performance.now();
+      if (!this.missingSince) this.missingSince = now;
+      if (!next || now - this.missingSince > 100) this.hold(); else this.wake();
+      return next;
+    }
+    this.missingSince = 0;
+    this.release();
     if (index !== this.depthIndex) { renderer.setDepth(plane, track.width, track.height); this.depthIndex = index; track.request(index); }
     const ratio = window.devicePixelRatio || 1;
     const box = video.getBoundingClientRect();
@@ -336,6 +370,23 @@ export class DepthVideoElement extends HTMLElement {
     renderer.draw(this.settings, shift, steps(this.settings, shift[0], shift[1], video.videoWidth, video.videoHeight), rect, this.background);
     this.stats.frames++; this.stats.drawMs += performance.now() - started;
     return true;
+  }
+
+  // Holds playback while the 3D view lacks depth (see waitingForDepth), and resumes it once it has.
+  private hold(): void {
+    const video = this.videoElement;
+    if (this.held || !video || video.paused || video.ended) return;
+    this.held = true;
+    this.setAttribute("waiting", "");
+    video.pause();
+  }
+
+  private release(): void {
+    if (!this.held) return;
+    this.held = false;
+    this.removeAttribute("waiting");
+    const video = this.videoElement;
+    if (video?.paused) void video.play().catch(() => undefined);
   }
 
   // Follows the presented frames: during this callback the video shows exactly the frame at metadata.mediaTime, so the

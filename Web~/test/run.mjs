@@ -16,14 +16,26 @@ const server = createServer(async (request, response) => {
     if (!path.startsWith(root)) throw new Error("outside");
     const info = await stat(path);
     const bytes = await readFile(path);
+    // ?delay=ms answers late; ?throttle=bytes-per-second sends the body slowly (a slow network, so the video must buffer).
+    const query = new URL(request.url, "http://x").searchParams;
+    const delay = Number(query.get("delay") ?? 0), rate = Number(query.get("throttle") ?? 0);
+    if (delay) await new Promise(done => setTimeout(done, delay));
+    const send = async body => {
+      if (!rate) return response.end(body);
+      for (let at = 0; at < body.length && !response.destroyed; at += 8192) {
+        response.write(body.subarray(at, at + 8192));
+        await new Promise(done => setTimeout(done, 8192 / rate * 1000));
+      }
+      response.end();
+    };
     const headers = { "Content-Type": types[extname(path)] ?? "application/octet-stream", "Accept-Ranges": "bytes", "Cache-Control": "no-store" };
     const range = /bytes=(\d*)-(\d*)/.exec(request.headers.range ?? "");
     if (range) {
       const start = range[1] ? Number(range[1]) : info.size - Number(range[2]);
       const end = range[1] && range[2] ? Number(range[2]) : info.size - 1;
       response.writeHead(206, { ...headers, "Content-Range": `bytes ${start}-${end}/${info.size}`, "Content-Length": end - start + 1 });
-      response.end(bytes.subarray(start, end + 1));
-    } else { response.writeHead(200, { ...headers, "Content-Length": info.size }); response.end(bytes); }
+      await send(bytes.subarray(start, end + 1));
+    } else { response.writeHead(200, { ...headers, "Content-Length": info.size }); await send(bytes); }
   } catch { response.writeHead(404); response.end(); }
 });
 await new Promise(done => server.listen(0, "127.0.0.1", done));
@@ -118,16 +130,18 @@ await test("turned, the near square moves against the background and stays whole
 });
 
 await test("playing, depth follows every presented frame", async () => {
-  await page.evaluate(() => { player.tiltTarget = [1, 0]; window.presented = 0; const video = player.video; const count = () => { presented++; video.requestVideoFrameCallback(count); }; video.requestVideoFrameCallback(count); video.loop = true; void video.play(); });
+  await page.evaluate(() => { player.tiltTarget = [1, 0]; window.presented = 0; window.holds = 0; player.video.addEventListener("pause", () => holds++); const video = player.video; const count = () => { presented++; video.requestVideoFrameCallback(count); }; video.requestVideoFrameCallback(count); video.loop = true; void video.play(); });
   for (let i = 0; i < 24; ++i) {
     await page.waitForTimeout(97);
     const image = await capture();
     const [x, run] = square(image, ...band);
     console.log(`  # playing sample ${i}: square at ${x}, ${run} columns`);
-    assert(run >= 74, `square split while playing (sample ${i}): ${run} columns`);
+    // At the left edge the square is cut by the picture's border (it wraps there), not by depth out of step.
+    if (x > 2) assert(run >= 74, `square split while playing (sample ${i}): ${run} columns at ${x}`);
   }
-  const presented = await page.evaluate(() => { player.video.pause(); return presented; });
+  const [presented, holds] = await page.evaluate(() => { const counted = holds; player.video.pause(); return [presented, counted]; });
   assert(presented > 20, `video frames presented while its picture is hidden: ${presented}`);
+  assert(holds === 0, `smooth playback was held for depth ${holds} times`);
 });
 
 await test("the 3D button turns it off and on", async () => {
@@ -155,6 +169,49 @@ await test("the mouse turns the view and leaving returns it straight on", async 
   assert(tilt[0] === 0 && tilt[1] === 0 && canvas === "none", JSON.stringify({ tilt, canvas }));
 });
 
+await test("turning a phone turns the view, relative to how it is held, and the mouse is ignored then", async () => {
+  await mount(fixture);
+  await seek(1);
+  const turn = (beta, gamma) => page.evaluate(([beta, gamma]) => { window.dispatchEvent(new DeviceOrientationEvent("deviceorientation", { alpha: 0, beta, gamma })); }, [beta, gamma]);
+  const tilt = () => page.evaluate(() => player.currentTilt);
+  await page.evaluate(() => { player.tiltTarget = null; });
+  // Held at 40 degrees forward: that is straight on.
+  await turn(40, 0);
+  await frames(3);
+  let now = await tilt();
+  assert(Math.abs(now[0]) < 0.01 && Math.abs(now[1]) < 0.01, `held still: ${JSON.stringify(now)}`);
+  // Portrait: rolling it 10 degrees (half the default 20 degree range) turns the view sideways; tipping it forward, up.
+  await turn(40, 10);
+  await frames(3);
+  now = await tilt();
+  assert(Math.abs(now[0] + 0.5) < 0.05 && Math.abs(now[1]) < 0.05, `rolled: ${JSON.stringify(now)}`);
+  const drawn = await page.evaluate(() => getComputedStyle(player.shadowRoot.querySelector("canvas")).display);
+  assert(drawn === "block", `the 3D view is not shown when the phone turns: ${drawn}`);
+  await turn(50, 0);
+  await frames(3);
+  now = await tilt();
+  assert(now[1] > 0.3 && Math.abs(now[0]) < 0.2, `tipped: ${JSON.stringify(now)}`);
+  // The mouse no longer steers once the device reports its orientation.
+  const box = await page.locator("depth-video").boundingBox();
+  await page.mouse.move(box.x + 4, box.y + box.height - 4);
+  await frames(3);
+  const after = await tilt();
+  assert(Math.abs(after[0] - now[0]) < 0.05 && Math.abs(after[1] - now[1]) < 0.05, `the mouse moved it: ${JSON.stringify(after)}`);
+  // Held turned, the neutral pose follows: after a few seconds the view is mostly back to straight on.
+  for (let i = 0; i < 30; ++i) { await turn(40, 10); await page.waitForTimeout(100); }
+  now = await tilt();
+  assert(Math.abs(now[0]) < 0.25, `held turned for 3 s: ${JSON.stringify(now)}`);
+  // Landscape (the screen rotated 90 degrees): the axes swap.
+  await page.evaluate(() => Object.defineProperty(screen.orientation, "angle", { configurable: true, get: () => 90 }));
+  await page.waitForTimeout(1100);
+  await turn(40, 0);
+  await turn(30, 0);
+  await frames(3);
+  now = await tilt();
+  await page.evaluate(() => delete screen.orientation.angle);
+  assert(now[0] > 0.4 && Math.abs(now[1]) < 0.05, `landscape, tipped back: ${JSON.stringify(now)}`);
+});
+
 await test("finds Name.depth.webm with depth-src=auto, and its own video from src", async () => {
   await mount(`<depth-video depth-src="auto" src="fixtures/clip.webm" muted controls></depth-video>`);
   const state = await page.evaluate(() => ({ has: player.hasDepth, own: !!player.shadowRoot.querySelector("video"), controls: player.video.controls }));
@@ -175,15 +232,66 @@ await test("without a depth video it is a plain video, with no 3D button", async
   }
 });
 
+await test("holds playback until the depth video arrives, then plays in 3D", async () => {
+  await mount(`<depth-video depth-src="fixtures/clip.depth.webm?delay=1500" max-angle="10" smoothing="0"><video muted playsinline preload="auto" src="fixtures/clip.webm"></video></depth-video>`, false);
+  await page.evaluate(() => { player.tiltTarget = [1, 0]; void player.video.play().catch(() => {}); });
+  await page.waitForTimeout(600);
+  let state = await page.evaluate(() => ({ held: player.waitingForDepth, attribute: player.hasAttribute("waiting"), paused: player.video.paused, time: player.video.currentTime, has: player.hasDepth }));
+  assert(state.held && state.attribute && state.paused && state.time < 0.1 && !state.has, `while the depth video loads: ${JSON.stringify(state)}`);
+  await page.waitForFunction(() => player.hasDepth, null, { timeout: 10000 });
+  await page.waitForTimeout(700);
+  state = await page.evaluate(() => ({ held: player.waitingForDepth, attribute: player.hasAttribute("waiting"), paused: player.video.paused, time: player.video.currentTime }));
+  assert(!state.held && !state.attribute && !state.paused && state.time > 0.3, `once it arrived: ${JSON.stringify(state)}`);
+  const [x, run] = square(await capture(), ...band);
+  assert(run >= 74, `square split after the held start: ${run} columns at ${x}`);
+  await page.evaluate(() => player.video.pause());
+});
+
+await test("buffering: a slowly loading video keeps its depth in step", async () => {
+  await mount(`<depth-video depth-src="fixtures/clip.depth.webm" max-angle="10" smoothing="0"><video muted playsinline preload="auto" src="fixtures/clip.webm?throttle=60000"></video></depth-video>`);
+  await page.evaluate(() => { window.stalls = 0; player.video.addEventListener("waiting", () => stalls++); player.tiltTarget = [1, 0]; void player.video.play(); });
+  let samples = 0;
+  const end = Date.now() + 12000;
+  while (Date.now() < end && !(await page.evaluate(() => player.video.ended))) {
+    await page.waitForTimeout(150);
+    const [x, run] = square(await capture(), ...band);
+    // At the left edge the square is cut by the picture's border (it wraps there), not by depth out of step.
+    if (x > 2) assert(run >= 74, `square split while buffering (sample ${samples}): ${run} columns at ${x}`);
+    ++samples;
+  }
+  const state = await page.evaluate(() => ({ stalls, time: player.video.currentTime, ended: player.video.ended }));
+  console.log(`  # ${samples} samples, ${state.stalls} stalls, reached ${state.time.toFixed(2)} s`);
+  assert(state.stalls >= 1 && samples >= 10, `the throttled video never had to wait for data: ${JSON.stringify(state)}`);
+  await page.evaluate(() => player.video.pause());
+});
+
+await test("seeking while playing shows the new frame, never the one before the seek", async () => {
+  await mount(fixture);
+  await page.evaluate(() => new Promise(done => { player.tiltTarget = [1, 0]; player.video.addEventListener("seeked", done, { once: true }); player.video.currentTime = 0.5; }));
+  await page.evaluate(() => player.video.play());
+  await page.waitForTimeout(300); // About 0.8 s: the square near x 380.
+  await page.evaluate(() => new Promise(done => { player.video.addEventListener("seeked", done, { once: true }); player.video.currentTime = 2.2; }));
+  // From 2.2 s the square starts near x 96 and moves 16 pixels a frame: any picture showing it past x 300 is from before the seek.
+  for (let i = 0; i < 3; ++i) {
+    const [x, run] = square(await capture(), ...band);
+    assert(run >= 74 && x >= 70 && x < 300, `after the seek (sample ${i}): square at ${x}, ${run} columns`);
+  }
+  const state = await page.evaluate(() => { player.video.pause(); return { time: player.video.currentTime, canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display }; });
+  assert(state.time > 2.2 && state.canvas === "block", JSON.stringify(state));
+});
+
 await test("profile: 1080p, turned and playing", async () => {
   await mount(`<depth-video id="big" depth-src="fixtures/clip1080.depth.webm" smoothing="0"><video muted loop src="fixtures/clip1080.webm"></video></depth-video>`);
   const result = await page.evaluate(async () => {
     const canvas = player.shadowRoot.querySelector("canvas");
     player.tiltTarget = [0.7, 0.4];
+    let holds = 0;
+    player.video.addEventListener("pause", () => holds++);
     await player.video.play();
     const times = [];
     let last = performance.now();
     await new Promise(done => { const step = now => { times.push(now - last); last = now; times.length < 180 ? requestAnimationFrame(step) : done(); }; requestAnimationFrame(step); });
+    const held = holds;
     player.video.pause();
     const gl = canvas.getContext("webgl");
     const info = gl.getExtension("WEBGL_debug_renderer_info");
@@ -203,10 +311,11 @@ await test("profile: 1080p, turned and playing", async () => {
     time(true);
     const view = time(false), withRefine = time(true);
     times.sort((a, b) => a - b);
-    return { gpu: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown", frameMedian: times[90], frame95: times[171], stats: player.renderStats, view, refine: withRefine - view };
+    return { holds: held, gpu: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown", frameMedian: times[90], frame95: times[171], stats: player.renderStats, view, refine: withRefine - view };
   });
   console.log(`  # ${JSON.stringify(result)}`);
   assert(result.frameMedian < 34, `frames took ${result.frameMedian} ms`);
+  assert(result.holds === 0, `1080p playback was held for depth ${result.holds} times`);
 });
 
 console.log(problems.length ? `# console problems:\n${problems.join("\n")}` : "# no console errors or warnings");

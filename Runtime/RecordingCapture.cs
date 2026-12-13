@@ -26,7 +26,7 @@ namespace NativeRuntimeRecorder
         readonly CommandBuffer depthCommands;
         readonly int depthKernel, blankKernel, depthGroups;
         readonly LocalKeyword depthArray;
-        int depthFrame = -1, depthCameraFrame = -1;
+        int depthFrame = -1, depthCameraFrame = -1, firstDepthWaits;
         internal RenderTexture Source { get; private set; }
 
         internal static bool IsSupported(out string error)
@@ -98,6 +98,9 @@ namespace NativeRuntimeRecorder
             if (!session.Ready || session.CaptureEnded || session.Finished) return;
             var captureFrame = (long)(session.Elapsed * frameRate);
             if (captureFrame < nextCaptureFrame) return;
+            // The session can become ready between the depth camera's rendering and the capture: the first frame waits for the
+            // camera's first conversion (two frames at most, in case it never renders), so no recording opens without depth.
+            if (depth != null && depthFrame < 0 && firstDepthWaits++ < 2) return;
             session.SkippedFrames += (int)(captureFrame - nextCaptureFrame);
             nextCaptureFrame = captureFrame + 1;
             using var scope = CaptureMarker.Auto();

@@ -9,7 +9,7 @@ using UnityEngine.UIElements;
 
 namespace NativeRuntimeRecorder.Tests
 {
-    // The default video library over real recordings: listing, playback, upload status and consent.
+    // The default video library over real recordings: listing, playback, upload status, consent and the 3D view.
     public sealed class VideoLibraryTests
     {
         sealed class FakeSharing : IRecordingSharing
@@ -71,6 +71,7 @@ namespace NativeRuntimeRecorder.Tests
         {
             if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
             scene = new GameObject("Library fixture", typeof(Camera), typeof(AudioListener));
+            scene.tag = "MainCamera";
             directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderLibrary-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             var recorder = ScreenRecorder.Instance;
@@ -81,6 +82,8 @@ namespace NativeRuntimeRecorder.Tests
             foreach (var path in paths)
             {
                 saved = null;
+                // The newer recording has a depth video beside it.
+                recorder.RecordDepth = path == paths[1];
                 Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
                 recordedSize = new Vector2Int(recorder.Width, recorder.Height);
                 Assert.That(recorder.VideoKbps, Is.EqualTo(Mathf.RoundToInt(recorder.VideoBitsPerPixel * recorder.Width * recorder.Height * recorder.FrameRate / 1000f)).Within(1));
@@ -90,6 +93,7 @@ namespace NativeRuntimeRecorder.Tests
                 while (saved == null) yield return null;
                 while (recorder.IsBusy) yield return null;
             }
+            recorder.RecordDepth = false;
             File.SetLastWriteTime(paths[0], DateTime.Now.AddMinutes(-5));
 
             library = new GameObject("Video library");
@@ -103,7 +107,8 @@ namespace NativeRuntimeRecorder.Tests
             // Rows bind after the first layout.
             var bound = Time.realtimeSinceStartup;
             while (view.Query<Label>(className: "nrr-row-name").ToList().Count(name => name.text.Length > 0) < 2 && Time.realtimeSinceStartup - bound < 5) yield return null;
-            Assert.That(component.Library.Recordings.Select(file => file.Name), Is.EqualTo(new[] { "newer.webm", "older.webm" }));
+            Assert.That(component.Library.Recordings.Select(file => file.Name), Is.EqualTo(new[] { "newer.webm", "older.webm" }), "A depth video is part of its recording, not a row.");
+            Assert.That(component.Library.Recordings.Select(file => file.DepthPath != null), Is.EqualTo(new[] { true, false }));
             Assert.That(view.Selected?.Name, Is.EqualTo("newer.webm"), "The newest recording is selected.");
 
             // The consent banner asks first; status pills show upload progress.
@@ -134,12 +139,37 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(Brightness(player.Texture), Is.GreaterThan(8), "The preview shows the picture, not just a running clock.");
             Assert.That(new Vector2Int(player.Texture.width, player.Texture.height), Is.EqualTo(recordedSize), "The picture is at the recording's own resolution.");
 
+            // With depth, the 3D button shows, on, and turns the view off and on; the pointer over the picture turns it.
+            Assert.That(player.HasDepth, Is.True);
+            var depthButton = view.Q<Button>(className: "nrr-depth-button");
+            yield return new WaitForSecondsRealtime(.15f);
+            Assert.That(depthButton.resolvedStyle.display, Is.EqualTo(DisplayStyle.Flex));
+            Assert.That(player.Depth3D && depthButton.ClassListContains("nrr-depth-button--on"), Is.True, "3D is on by default.");
+            using (var submit = NavigationSubmitEvent.GetPooled()) { submit.target = depthButton; depthButton.SendEvent(submit); }
+            yield return new WaitForSecondsRealtime(.15f);
+            Assert.That(player.Depth3D || depthButton.ClassListContains("nrr-depth-button--on"), Is.False);
+            Assert.That(player.Playing, Is.True, "Turning 3D off does not interrupt playback.");
+            using (var submit = NavigationSubmitEvent.GetPooled()) { submit.target = depthButton; depthButton.SendEvent(submit); }
+            yield return new WaitForSecondsRealtime(.15f);
+            Assert.That(player.Depth3D && depthButton.ClassListContains("nrr-depth-button--on"), Is.True);
+            var picture = view.Q(className: "nrr-video").worldBound;
+            var pointer = new Event { type = EventType.MouseMove, mousePosition = new Vector2(picture.xMax - 2, picture.center.y) };
+            using (var move = PointerMoveEvent.GetPooled(pointer)) { move.target = view.Q(className: "nrr-preview"); view.Q(className: "nrr-preview").SendEvent(move); }
+            Assert.That(player.TiltTarget.x, Is.GreaterThan(.9f), "The right edge turns the view right.");
+            Assert.That(Mathf.Abs(player.TiltTarget.y), Is.LessThan(.1f));
+            yield return new WaitForSecondsRealtime(.5f);
+            Assert.That(player.Tilt.x, Is.GreaterThan(.5f));
+            player.TiltTarget = Vector2.zero;
+
             // Selecting another recording plays it; closing stops playback.
             view.Select(component.Library.Recordings[1]);
             Assert.That(view.Selected.Name, Is.EqualTo("older.webm"));
             start = Time.realtimeSinceStartup;
             while (!player.Playing && Time.realtimeSinceStartup - start < 10) yield return null;
             Assert.That(player.Playing, Is.True);
+            yield return new WaitForSecondsRealtime(.15f);
+            Assert.That(player.HasDepth, Is.False);
+            Assert.That(depthButton.resolvedStyle.display, Is.EqualTo(DisplayStyle.None), "Without depth there is no 3D button.");
             component.Close();
             Assert.That(component.IsOpen, Is.False);
             Assert.That(player.IsOpen, Is.False);

@@ -289,10 +289,10 @@ namespace NativeRuntimeRecorder.Tests
                 {
                     // Rows are top-down. Eye depth 4.5 m: 32 + 203 * log(1000 / 4.5) / log(1000 / 0.5).
                     var expected = 32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000);
-                    // Every 0.1 s: the wall's depth from the start until blanking began (where on the recording's clock depends on
+                    // From the first frame, every 0.1 s: the wall's depth from the start until blanking began (where on the recording's clock depends on
                     // how quickly the session started), not one frame without it before then, and no depth from then on.
                     var samples = new List<(double time, int wall)>();
-                    for (var time = .1; time < playback.Duration - .05; time += .1)
+                    for (var time = 0.0; time < playback.Duration - .05; time += .1)
                     {
                         playback.Seek(time);
                         var sampled = Time.realtimeSinceStartup;
@@ -469,6 +469,118 @@ namespace NativeRuntimeRecorder.Tests
             player.Depth3D = false;
             yield return null; yield return null;
             Assert.That(Differences(Pixels(player.Texture), flat), Is.Zero, "3D off is flat.");
+            player.Close();
+            File.Delete(saved);
+            File.Delete(DepthVideo.PathFor(saved));
+        }
+
+        // A bar sweeping across the view: wherever the player is (playing, seeked to during playback, paused, or back at the
+        // start after looping) the depth it holds is of the frame it shows. The depth video decodes with the color frames at
+        // the same media time, so there are no two clocks to drift apart and no frame shown before its depth.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator PlayerDepthStaysOnTheShownFramePlayingSeekingPausedAndLooping()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            scene = new GameObject("Depth fixture", typeof(Camera), typeof(AudioListener));
+            var camera = scene.GetComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = new Color(.2f, .4f, .9f);
+            camera.fieldOfView = 60;
+            var hdCamera = camera.GetComponent("HDAdditionalCameraData");
+            if (hdCamera != null)
+            {
+                var mode = hdCamera.GetType().GetField("clearColorMode");
+                mode.SetValue(hdCamera, System.Enum.ToObject(mode.FieldType, 1));
+                hdCamera.GetType().GetField("backgroundColorHDR").SetValue(hdCamera, camera.backgroundColor);
+            }
+            var bar = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            bar.transform.SetParent(scene.transform);
+            bar.transform.localScale = new Vector3(.8f, 1, .2f);
+            var recorder = ScreenRecorder.Instance;
+            recorder.RecordDepth = true;
+            string saved = null, failed = null;
+            recorder.Saved += path => saved = path;
+            recorder.Failed += message => failed = message;
+            // Across the whole view (about 4.1 m each side at 4 m) in 1.2 s: a frame (1/30 s) moves it 2.4% of the width.
+            float Sweep(float seconds) => Mathf.Clamp(-3.6f + 6 * seconds, -3.6f, 3.6f);
+            bar.transform.position = new Vector3(Sweep(0), 0, 4);
+            Assert.That(recorder.StartRecordingTo(TestPath("player-sync")), Is.True, recorder.LastError);
+            var start = Time.realtimeSinceStartup;
+            while (recorder.EncodedSeconds < 1.4 && Time.realtimeSinceStartup - start < 20)
+            {
+                bar.transform.position = new Vector3(Sweep(Time.realtimeSinceStartup - start), 0, 4);
+                yield return null;
+            }
+            recorder.StopRecording();
+            while (saved == null && failed == null && Time.realtimeSinceStartup - start < 40) yield return null;
+            Assert.That(failed, Is.Null);
+
+            var player = new GameObject("Player").AddComponent<RecordingPlayer>();
+            player.transform.SetParent(scene.transform);
+            player.Autoplay = false;
+            player.Loop = true;
+            player.DepthView.Smoothing = 0;
+            player.Open(saved);
+            while (!player.Prepared && player.LastError == null && Time.realtimeSinceStartup - start < 60) yield return null;
+            Assert.That(player.LastError, Is.Null);
+            Assert.That(player.HasDepth, Is.True);
+            var depthField = typeof(RecordingPlayer).GetField("depthPlane", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var row = new Texture2D(player.Texture.width, 1, TextureFormat.RGBA32, false);
+            var samples = new List<string>();
+            var mismatches = new List<string>();
+            float shownMin = 1, shownMax = 0;
+            // Where the bar is across the middle row, 0 to 1: in the picture shown (straight on, the video itself) and in its depth.
+            void Sample(string phase)
+            {
+                var previous = RenderTexture.active;
+                RenderTexture.active = (RenderTexture)player.Texture;
+                row.ReadPixels(new Rect(0, player.Texture.height / 2, row.width, 1), 0, 0);
+                RenderTexture.active = previous;
+                var pixels = row.GetPixels32();
+                // The gray bar against the blue background, whatever the exposure, bloom or vignette.
+                bool Bar(Color32 pixel) => pixel.r > pixel.b * .6f && pixel.r > 40;
+                float sum = 0, count = 0;
+                for (var x = 0; x < pixels.Length; ++x) if (Bar(pixels[x])) { sum += x; ++count; }
+                var depth = (Texture2D)depthField.GetValue(player);
+                var plane = depth.GetPixelData<byte>(0);
+                var middle = depth.height / 2 * depth.width;
+                float depthSum = 0, depthCount = 0;
+                for (var x = 0; x < depth.width; ++x) if (plane[middle + x] > DepthVideo.FarLuma + 60) { depthSum += x; ++depthCount; }
+                // A bar cut by the frame's edge has no center to compare.
+                if (count < 8 || depthCount < 4 || Bar(pixels[0]) || Bar(pixels[^1]) || plane[middle] > DepthVideo.FarLuma + 60 || plane[middle + depth.width - 1] > DepthVideo.FarLuma + 60) return;
+                float shown = (sum / count + .5f) / pixels.Length, depthAt = (depthSum / depthCount + .5f) / depth.width;
+                shownMin = Mathf.Min(shownMin, shown); shownMax = Mathf.Max(shownMax, shown);
+                var sample = $"{phase} {player.CurrentTime:0.000}s: {shown:0.000}/{depthAt:0.000}";
+                samples.Add(sample);
+                // Within half a frame's movement.
+                if (Mathf.Abs(shown - depthAt) > .012f) mismatches.Add(sample);
+            }
+
+            player.Play();
+            var wraps = 0;
+            var last = 0.0;
+            var playing = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - playing < 3.2f)
+            {
+                yield return null;
+                if (player.CurrentTime < last - .3) ++wraps;
+                last = player.CurrentTime;
+                Sample("playing");
+            }
+            // Seeking while playing: straight to the new frame, still playing.
+            player.CurrentTime = .5;
+            for (var i = 0; i < 20; ++i) { yield return null; Sample("seeked"); }
+            Assert.That(player.Playing, Is.True, "Seeking during playback keeps playing.");
+            player.Pause();
+            for (var i = 0; i < 10; ++i) { yield return null; Sample("paused"); }
+            var trace = string.Join(" | ", samples);
+            Debug.Log($"[PlayerDepthSync] {samples.Count} samples, {wraps} loops, bar {shownMin:0.00}-{shownMax:0.00}");
+            Assert.That(mismatches, Is.Empty, "Depth of another frame than the one shown: " + trace);
+            Assert.That(wraps, Is.GreaterThanOrEqualTo(1), "It looped: " + trace);
+            Assert.That(samples.Count, Is.GreaterThan(40), trace);
+            Assert.That(shownMax - shownMin, Is.GreaterThan(.5f), "The bar crossed the view: " + trace);
+            Object.Destroy(row);
             player.Close();
             File.Delete(saved);
             File.Delete(DepthVideo.PathFor(saved));

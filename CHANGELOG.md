@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1
+
+- `<depth-video>` holds playback (pauses the video, then resumes it) while the 3D view lacks depth: until the depth video has loaded, and while the presented frame's depth is still decoding. The element has a `waiting` attribute meanwhile (`waitingForDepth`). After a seek it shows the video's own picture until the new frame's depth is ready, never the view of the frame before the seek.
+- A recording with depth no longer opens on a frame without depth when its session became ready between the depth camera's rendering and the first capture (seen in the built-in pipeline): the first capture waits for the camera's first depth conversion, two frames at most.
+
 ## 2.1.0
 
 - **Depth recording.** `RecordDepth` (off by default) also records the depth camera's depth as `Name.depth.webm` beside each recording: same frames, timestamps and keyframes, luma-only log distance (`DepthVideo`), at half size and a small bitrate. One compute dispatch per captured frame converts the camera's existing depth texture into the color frame's readback; no extra render pass. Works in the built-in pipeline, URP 17+ (render graph; the optional `NativeRuntimeRecorder.URP` assembly) and HDRP. `DepthBlanked` records frames without depth mid-recording; `DepthRemap` follows a picture distorted after rendering, such as a lens effect. Settings: `DepthResolutionScale`, `DepthBitsPerPixel`, `DepthNear`, `DepthFar`, `DepthCamera`.

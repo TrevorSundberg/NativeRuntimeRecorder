@@ -14,13 +14,13 @@ Plays [Native Runtime Recorder](https://github.com/TrevorSundberg/NativeRuntimeR
 <depth-video src="clip.webm" depth-src="auto" controls></depth-video>
 ```
 
-Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.0/native-runtime-recorder-depth-video-2.1.0.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
+Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.1/native-runtime-recorder-depth-video-2.1.1.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
 
 ## Behaviour
 
 - **Straight on, the picture is the video itself.** Only while turned does a canvas behind the video draw the view, with the video's own picture moved out of sight, so its controls, events and styling are untouched. In the video's native fullscreen, it plays flat.
 - **A 3D button** (top left of the picture, `::part(toggle)`), on by default, appears only when the depth video loaded. `no-toggle` hides it; `3d="off"` starts flat.
-- **Exact sync.** The depth video is fetched whole (a few percent of the recording) and decoded with WebCodecs frame by frame as the video presents its frames, paired by each frame's exact media time (`requestVideoFrameCallback`). It has no clock of its own, so seeking, buffering, pausing and looping cannot put it out of step; a frame is drawn only with its own depth.
+- **Exact sync.** The depth video is fetched whole (a few percent of the recording) and decoded with WebCodecs frame by frame as the video presents its frames, paired by each frame's exact media time (`requestVideoFrameCallback`). It has no clock of its own, so seeking, buffering, pausing and looping cannot put it out of step; a frame is drawn only with its own depth. When the 3D view lacks depth (the depth video still loading, or a frame's depth still decoding) playback is held, paused and then resumed, with a `waiting` attribute on the element meanwhile.
 - **Fallbacks.** No depth video, an unknown depth format, no WebCodecs VP9 or no WebGL: a plain video, and the reason in the console (info level).
 - **Input.** The mouse over the picture turns the view, and leaving returns it straight on. Phones and tablets turn with the device relative to how it is held (iOS asks for motion access on the first tap). `tiltTarget = [x, y]` (-1 to 1, +x right, +y up) takes over; `null` hands back.
 
@@ -40,7 +40,7 @@ Attributes, or `element.configure({...})`. The same names, defaults and math as 
 | `max-steps` | 24 | Most depth steps searched per pixel. |
 | `tilt-range` | 20 | Degrees of device rotation for full tilt. |
 
-Events: `depthchange` (the depth video loaded or went away; see `hasDepth`) and `depth3dchange` (`depth3D`).
+Events: `depthchange` (the depth video loaded or went away; see `hasDepth`) and `depth3dchange` (`depth3D`). `waitingForDepth` is true while playback is held for depth.
 
 ## Develop
 
