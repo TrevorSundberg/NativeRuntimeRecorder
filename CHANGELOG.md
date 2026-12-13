@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.3
+
+- A new recording replaces a depth video left at its name by an earlier recording that was deleted without it. Before, that depth video made saving the new recording fail ("Cannot create a file when that file already exists"), or, for a recording without depth, would have been taken for its depth. An existing recording is still never overwritten.
+
 ## 2.1.2
 
 - Every video frame is timed on the frame-rate grid. A game stall is still cut to one frame at `MinimumFrameRate` on average, but rounded to whole frames: before, a cut of 50 ms at 30 fps left every later frame half a frame off the grid, and FFmpeg's strict decode (with the nominal frame rate) reported two frames in one slot as non-monotonic timestamps. A service validating uploads that way rejected such recordings, and their depth videos.

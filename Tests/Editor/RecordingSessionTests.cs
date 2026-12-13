@@ -396,6 +396,53 @@ namespace NativeRuntimeRecorder.Tests
             }
         }
 
+        // A depth video left at a recording's name after that recording was deleted belongs to no recording: a new recording
+        // with that name replaces it (with its own depth, or none), and an existing recording is never overwritten.
+        [TestCase(true), TestCase(false), Timeout(30000)]
+        public void NewRecordingReplacesAnOrphanedDepthVideoButNeverARecording(bool withDepth)
+        {
+            var prefix = NewPath("orphan");
+            Create(path: prefix, rolling: true, size: 64, bitrate: 300, depth: withDepth ? new DepthFormat { Width = 24, Height = 16, Kbps = 60, Near = .5f, Far = 1000 } : null);
+            var manual = prefix + "-manual.webm";
+            var recent = prefix + "-recent.webm";
+            var taken = prefix + "-taken.webm";
+            foreach (var video in new[] { manual, recent, taken }) File.WriteAllText(DepthVideo.PathFor(video), "an earlier recording's depth");
+            File.WriteAllText(taken, "an earlier recording");
+            var pixels = new byte[session.ColorBytes + (withDepth ? RecordingCapture.DepthBytes(24, 16) : 0)];
+            Array.Fill(pixels, (byte)128);
+            var samples = new float[1600];
+            ProgressiveRecording recording = null;
+            for (var i = 0; i < 60; ++i)
+            {
+                if (i == 5) recording = session.BeginRecording(manual);
+                if (i == 40) session.EndRecording();
+                if (i == 50) { Assert.That(session.SaveRecent(recent), Is.True); Assert.That(session.SaveRecent(taken), Is.True); }
+                session.PushAudioAt(samples, 1, i / 30.0, 48000, i / 30.0);
+                Submit(i * 1000000L / 30, pixels);
+                WaitEncoded(i + 1);
+            }
+            Assert.That(SpinWait.SpinUntil(() => recording.IsCompleted || recording.FailedError != null, 10000), Is.True);
+            Assert.That(SpinWait.SpinUntil(() => Volatile.Read(ref session.PendingExports) == 0, 5000), Is.True);
+            WaitFinished();
+            Assert.That(recording.FailedError, Is.Null);
+            var errors = new Dictionary<string, string>();
+            while (session.Saved.TryDequeue(out var saved)) errors[saved.Path] = saved.Error;
+            Assert.That(errors[manual], Is.Null);
+            Assert.That(errors[recent], Is.Null);
+            Assert.That(errors[taken], Does.Contain("already exists"), "An existing recording is never replaced.");
+            Assert.That(File.ReadAllText(taken), Is.EqualTo("an earlier recording"));
+            Assert.That(File.ReadAllText(DepthVideo.PathFor(taken)), Is.EqualTo("an earlier recording's depth"), "Nor its depth.");
+            foreach (var video in new[] { manual, recent })
+            {
+                Assert.That(Encoding.ASCII.GetString(File.ReadAllBytes(video)), Does.Contain("V_VP9"));
+                if (withDepth) Assert.That(RecordingTags.Read(DepthVideo.PathFor(video)), Does.Contain(new KeyValuePair<string, string>(DepthVideo.FormatTag, DepthVideo.Format)), "Its own depth video.");
+                else Assert.That(DepthVideo.Find(video), Is.Null, "No earlier depth video taken for this recording's.");
+            }
+            foreach (var video in new[] { manual, recent, taken })
+                foreach (var file in new[] { video, DepthVideo.PathFor(video), video + ".partial", DepthVideo.PathFor(video) + ".partial" })
+                    if (File.Exists(file)) File.Delete(file);
+        }
+
         [TestCase(24000), TestCase(44100), TestCase(48000), TestCase(96000)]
         public void AudioSamplesKeepDspTimelineAndChannels(int rate)
         {

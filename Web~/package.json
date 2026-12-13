@@ -1,6 +1,6 @@
 {
   "name": "native-runtime-recorder-depth-video",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "<depth-video>: plays Native Runtime Recorder recordings in 3D with their depth videos (WebGL 1, WebCodecs), a plain video otherwise.",
   "license": "MIT",
   "repository": {

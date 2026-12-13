@@ -263,17 +263,21 @@ namespace NativeRuntimeRecorder
         void FinishManual(IntPtr encoder)
         {
             UpdateManual(encoder, true);
-            // The depth video appears first, so a recording is never seen without its depth.
-            if (Depth != null) MoveDepth(manualPath);
-            File.Move(manualPath + ".partial", manualPath);
+            Publish(manualPath);
             manualRecording.Completed = true;
             Saved.Enqueue(new SaveResult(manualPath, null));
         }
 
-        static void MoveDepth(string path)
+        // Gives a finished recording its name. Its depth video appears first, so the recording is never seen without it. An
+        // existing recording is never replaced, but a depth video already at the name whose recording is gone belongs to
+        // no recording: it would block this one, or be taken for this one's depth when it has none, so it goes.
+        void Publish(string path)
         {
+            if (File.Exists(path)) throw new IOException("A recording already exists at " + path);
             var depth = DepthVideo.PathFor(path);
-            File.Move(depth + ".partial", depth);
+            if (File.Exists(depth)) File.Delete(depth);
+            if (Depth != null) File.Move(depth + ".partial", depth);
+            File.Move(path + ".partial", path);
         }
 
         void Export()
@@ -285,8 +289,7 @@ namespace NativeRuntimeRecorder
                 {
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(job.path));
                     if (nrr_export(job.snapshot, job.path + ".partial", Depth != null ? DepthVideo.PathFor(job.path) + ".partial" : null) == 0) throw new IOException(Marshal.PtrToStringAnsi(nrr_snapshot_error(job.snapshot)));
-                    if (Depth != null) MoveDepth(job.path);
-                    File.Move(job.path + ".partial", job.path);
+                    Publish(job.path);
                 }
                 catch (Exception exception) { error = exception.Message; }
                 finally { nrr_snapshot_destroy(job.snapshot); }
