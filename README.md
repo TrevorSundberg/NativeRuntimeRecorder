@@ -126,6 +126,10 @@ The audio plays through an `AudioSource` added to the same GameObject.
 
 The view is a relief, not a perspective camera, the way Facebook's 3D photos move: the frame stays put while points nearer than `Focus` move against the viewer and farther ones with them, by at most `MaxAngle` degrees over `DepthScale` frame heights of depth. Each pixel finds the surface that lands on it by searching its ray, nearest first; a color-guided filter rebuilds the smaller depth at color resolution, so depth edges follow color edges and compression noise smooths out; and the picture mirrors and blurs beyond its edges, so turning never reveals empty space. All of it is in `DepthViewSettings` (`RecordingPlayer.DepthView`), with the same names and defaults as the web component.
 
+**Cost**, measured in an HDRP game on an RTX 3070 Laptop GPU (Direct3D 12), recording 1280x800 color with 640x400 depth at 30 fps, depth off and on in alternating runs:
+- Recording depth added 0.1-0.2 ms of GPU and render-thread time per frame, through a fisheye `DepthRemap` too, and the main thread's capture stayed at 0.007 ms with no allocations or dropped frames. The encoder thread spent 0.8-1.5 ms more per frame.
+- Playing in 3D, the player's depth refine took 0.11 ms of GPU time once per new video frame, and the turned view 0.05 ms whenever the frame or the turn changes. At 2560x1600 these were 0.36 and 0.20 ms. Straight on, the player only copies the frame, which took 0.02 ms.
+
 **In browsers.** `Web~` is the `<depth-video>` web component (TypeScript, no dependencies, about 27 KB minified), released as `native-runtime-recorder-depth-video-<version>.tgz` with each [GitHub release](https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases):
 
 ```html
