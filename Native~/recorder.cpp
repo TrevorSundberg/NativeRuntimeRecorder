@@ -153,13 +153,30 @@ struct Recorder {
   }
 };
 
-API int nrr_version() { return 2; }
+API int nrr_version() { return 3; }
 
-API Recorder *nrr_create(const char *path, const char *temp_directory, int width, int height, int fps, int kbps, int threads) {
+// Compression settings, mirrored by the managed NativeSettings struct.
+struct EncoderSettings {
+  int rate_control;     // 0 constant bitrate, 1 variable bitrate, 2 constrained quality
+  int quality;          // 0-63 quantizer target for constrained quality (lower is better)
+  int min_quantizer;    // 0-63
+  int max_quantizer;    // 0-63
+  int speed;            // libvpx realtime cpu-used, 5 (better) to 9 (fastest)
+  int keyframe_ms;      // maximum keyframe interval
+  int audio_kbps;       // 6-510
+  int audio_complexity; // 0-10
+};
+
+API Recorder *nrr_create(const char *path, const char *temp_directory, int width, int height, int fps, int kbps, int threads,
+                         const EncoderSettings *settings) {
   auto r = std::make_unique<Recorder>();
   r->width = width;
   r->height = height;
-  if (width < 16 || height < 16 || width % 2 || height % 2 || fps < 1 || kbps < 1 || threads < 1)
+  const auto &s = *settings;
+  if (width < 16 || height < 16 || width % 2 || height % 2 || fps < 1 || kbps < 1 || threads < 1 ||
+      s.rate_control < 0 || s.rate_control > 2 || s.quality < 0 || s.quality > 63 || s.min_quantizer < 0 ||
+      s.max_quantizer > 63 || s.min_quantizer > s.max_quantizer || s.speed < 5 || s.speed > 9 || s.keyframe_ms < 100 ||
+      s.audio_kbps < 6 || s.audio_kbps > 510 || s.audio_complexity < 0 || s.audio_complexity > 10)
     return nullptr;
   r->path = path;
   r->temp_directory = temp_directory;
@@ -168,8 +185,8 @@ API Recorder *nrr_create(const char *path, const char *temp_directory, int width
   int status;
   r->audio = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &status);
   if (status != OPUS_OK) return nullptr;
-  opus_encoder_ctl(r->audio, OPUS_SET_BITRATE(128000));
-  opus_encoder_ctl(r->audio, OPUS_SET_COMPLEXITY(3));
+  opus_encoder_ctl(r->audio, OPUS_SET_BITRATE(s.audio_kbps * 1000));
+  opus_encoder_ctl(r->audio, OPUS_SET_COMPLEXITY(s.audio_complexity));
   opus_encoder_ctl(r->audio, OPUS_GET_LOOKAHEAD(&r->preskip));
   vpx_codec_enc_cfg_t cfg;
   if (vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0) != VPX_CODEC_OK)
@@ -180,21 +197,26 @@ API Recorder *nrr_create(const char *path, const char *temp_directory, int width
   cfg.g_timebase.num = 1;
   cfg.g_timebase.den = 1000000;
   cfg.g_lag_in_frames = 0;
-  cfg.rc_end_usage = VPX_CBR;
+  // Constrained quality treats the bitrate as a ceiling.
+  cfg.rc_end_usage = s.rate_control == 0 ? VPX_CBR : s.rate_control == 1 ? VPX_VBR : VPX_CQ;
   cfg.rc_target_bitrate = kbps;
-  cfg.rc_min_quantizer = 4;
-  cfg.rc_max_quantizer = 63;
-  cfg.rc_undershoot_pct = 5;
-  cfg.rc_overshoot_pct = 5;
-  cfg.rc_buf_initial_sz = 250;
-  cfg.rc_buf_optimal_sz = 250;
-  cfg.rc_buf_sz = 500;
+  cfg.rc_min_quantizer = s.min_quantizer;
+  cfg.rc_max_quantizer = s.max_quantizer;
+  if (s.rate_control == 0) {
+    cfg.rc_undershoot_pct = 5;
+    cfg.rc_overshoot_pct = 5;
+    cfg.rc_buf_initial_sz = 250;
+    cfg.rc_buf_optimal_sz = 250;
+    cfg.rc_buf_sz = 500;
+  }
   cfg.rc_dropframe_thresh = 0;
-  cfg.kf_max_dist = fps * 2;
+  cfg.kf_max_dist = std::max(1, static_cast<int>(static_cast<int64_t>(fps) * s.keyframe_ms / 1000));
   if (vpx_codec_enc_init(&r->video, vpx_codec_vp9_cx(), &cfg, 0) != VPX_CODEC_OK)
     return nullptr;
   r->video_initialized = true;
-  if (vpx_codec_control(&r->video, VP8E_SET_CPUUSED, 9) != VPX_CODEC_OK)
+  if (vpx_codec_control(&r->video, VP8E_SET_CPUUSED, s.speed) != VPX_CODEC_OK)
+    return nullptr;
+  if (s.rate_control == 2 && vpx_codec_control(&r->video, VP8E_SET_CQ_LEVEL, s.quality) != VPX_CODEC_OK)
     return nullptr;
   if (vpx_codec_control(&r->video, VP9E_SET_ROW_MT, 1) != VPX_CODEC_OK)
     return nullptr;
