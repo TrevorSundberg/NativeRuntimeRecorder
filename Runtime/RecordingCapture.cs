@@ -32,10 +32,11 @@ namespace NativeRuntimeRecorder
             return error == null;
         }
 
-        internal static void ValidateSettings(int width, int height, int frameRate, int bitrate, int threads)
+        internal static void ValidateSettings(int width, int height, int frameRate, int bitrate, int threads, int minimumFrameRate = RecordingSession.DefaultMinimumFrameRate)
         {
-            if (width < 16 || height < 16 || width % 8 != 0 || height % 2 != 0 || frameRate < 1 || frameRate > 120 || bitrate < 1 || threads < 1)
-                throw new ArgumentOutOfRangeException(nameof(width), "Use even dimensions (width divisible by 8), 1-120 fps, and positive bitrate/thread count.");
+            if (width < 16 || height < 16 || width % 8 != 0 || height % 2 != 0 || frameRate < 1 || frameRate > 120 || bitrate < 1 || threads < 1 ||
+                minimumFrameRate < 1 || minimumFrameRate > frameRate)
+                throw new ArgumentOutOfRangeException(nameof(width), "Use even dimensions (width divisible by 8), 1-120 fps, a minimum frame rate from 1 to the frame rate, and positive bitrate/thread count.");
         }
 
         internal RecordingCapture(int width, int height, int frameRate)

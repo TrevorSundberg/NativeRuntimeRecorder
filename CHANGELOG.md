@@ -4,6 +4,8 @@
 
 - Runtime screen and audio recording to VP9/Opus WebM, with GPU colour conversion, asynchronous readback, and background encoding, muxing and file IO.
 - Rolling replay buffer (`AlwaysRecording`, `SaveRecent`) alongside manual recordings.
+- `RecorderOptions`: capture size and rate, minimum frame rate, compression (rate control, quality, quantizers, speed, keyframe interval, Opus bitrate and complexity) and opt-in frame pacing. Exposed through Inspector components (`ScreenRecorderComponent`, `RecordingUploaderComponent`, `RecordingPlayer`) over plain C# APIs.
+- Hotkeys and cursor input through Rewired (`NRR_REWIRED`), the Input System or the legacy Input Manager.
 - Progressive recordings: sealed 8 MiB parts can upload before a recording ends.
 - WebM metadata tags (`ScreenRecorder.Tags`).
 - Overridable recording indicators drawn after capture (`IRecordingIndicator`, `ScreenIndicator`, `SceneViewIndicator`).

@@ -10,19 +10,6 @@ namespace NativeRuntimeRecorder
         internal int Size = 28;
         internal static bool IsVisible => Cursor.visible && Cursor.lockState != CursorLockMode.Locked;
 
-        // Pointer position in screen pixels (bottom-left origin), or null without a mouse.
-        internal static Vector2? MousePosition()
-        {
-#if ENABLE_LEGACY_INPUT_MANAGER
-            return Input.mousePresent ? Input.mousePosition : null;
-#elif NRR_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
-            var mouse = UnityEngine.InputSystem.Mouse.current;
-            return mouse == null ? null : mouse.position.ReadValue();
-#else
-            return null;
-#endif
-        }
-
         internal void Draw(RenderTexture target, int width, int height, Vector2 pointer, bool flipY = false)
         {
             material ??= new Material(Resources.Load<Shader>("NativeRuntimeRecorderCursor")) { hideFlags = HideFlags.HideAndDontSave };

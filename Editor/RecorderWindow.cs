@@ -9,10 +9,26 @@ namespace NativeRuntimeRecorder.Editor
         [MenuItem("Window/Native Runtime Recorder")]
         static void Open() => GetWindow<RecorderWindow>("Recorder");
 
+        SceneViewOptionsHolder holder;
+        SerializedObject serialized;
+        bool showOptions;
+        Vector2 scroll;
+
         void OnInspectorUpdate() => Repaint();
+
+        void OnEnable()
+        {
+            holder = CreateInstance<SceneViewOptionsHolder>();
+            holder.hideFlags = HideFlags.DontSave;
+            JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(SceneViewRecorder.Options), holder.Options);
+            serialized = new SerializedObject(holder);
+        }
+
+        void OnDisable() => DestroyImmediate(holder);
 
         void OnGUI()
         {
+            scroll = EditorGUILayout.BeginScrollView(scroll);
             if (!ScreenRecorder.IsSupported(out var error)) EditorGUILayout.HelpBox(error, MessageType.Error);
             EditorGUILayout.LabelField("Game (Play Mode)", EditorStyles.boldLabel);
             using (new EditorGUI.DisabledScope(!Application.isPlaying))
@@ -39,6 +55,22 @@ namespace NativeRuntimeRecorder.Editor
                     if (GUILayout.Button("Save recent")) SceneViewRecorder.SaveRecent();
                 }
             }
+            SceneViewRecorder.AlwaysRefresh = EditorGUILayout.Toggle(new GUIContent("Always refresh while recording",
+                "Turns on the Scene view's Always Refresh while recording, so animated materials and effects move."), SceneViewRecorder.AlwaysRefresh);
+            showOptions = EditorGUILayout.Foldout(showOptions, "Scene view options", true);
+            if (showOptions)
+            {
+                serialized.Update();
+                var property = serialized.FindProperty(nameof(SceneViewOptionsHolder.Options));
+                var end = property.GetEndProperty();
+                for (var enter = true; property.NextVisible(enter) && !SerializedProperty.EqualContents(property, end); enter = false)
+                    EditorGUILayout.PropertyField(property, true);
+                if (serialized.ApplyModifiedProperties())
+                {
+                    JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(holder.Options), SceneViewRecorder.Options);
+                    SceneViewRecorder.SaveOptions();
+                }
+            }
             EditorGUILayout.Space();
             if (GUILayout.Button("Open recordings folder"))
             {
@@ -46,6 +78,7 @@ namespace NativeRuntimeRecorder.Editor
                 System.IO.Directory.CreateDirectory(directory);
                 EditorUtility.RevealInFinder(directory);
             }
+            EditorGUILayout.EndScrollView();
         }
     }
 }

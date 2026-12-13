@@ -25,6 +25,18 @@ or add it to `Packages/manifest.json`:
 
 Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.
 
+## Components and code
+
+Every feature is a plain C# API, plus a component that exposes the same settings in the Inspector:
+
+| Component (Add Component › Native Runtime Recorder) | Wraps | Settings |
+| --- | --- | --- |
+| **Screen Recorder** (`ScreenRecorderComponent`) | `ScreenRecorder` | `RecorderOptions`, hotkeys, indicator font |
+| **Recording Uploader** (`RecordingUploaderComponent`) | `RecordingUploader` | Endpoint, API key, app ID, consent |
+| **Recording Player** (`RecordingPlayer`) | the native decoder | Output size, autoplay, loop, volume |
+
+Put a **Screen Recorder** on a GameObject in your first scene (or a persistent prefab) and you have F9 to record and F10 to save recent history, with no code. Components apply their settings in `OnEnable`. From code, `ScreenRecorder.Instance.Apply(options)` does the same.
+
 ## Record in game
 
 ```csharp
@@ -38,11 +50,26 @@ recorder.Saved += path => Debug.Log(path);
 recorder.Failed += error => Debug.LogWarning(error);
 ```
 
-Files go to the user's Videos folder (`<Videos>/<productName>`), or `persistentDataPath` on mobile. Settings (`Width`, `Height`, `FrameRate`, `VideoKbps`, `EncoderThreads`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`) apply when the next buffer starts. The active `AudioListener` is found automatically, or call `AttachAudioListener`. The audio tap is an `OnAudioFilterRead` component, so the listener's GameObject must not also hold an `AudioSource`.
+Files go to the user's Videos folder (`<Videos>/<productName>`), or `persistentDataPath` on mobile. The active `AudioListener` is found automatically, or call `AttachAudioListener`. The audio tap is an `OnAudioFilterRead` component, so the listener's GameObject must not also hold an `AudioSource`.
 
 `recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags.
 
-Bind your own keys; the package does not read input in players.
+### Settings
+
+Each `RecorderOptions` field is also a `ScreenRecorder` property. Encoder settings apply when the next buffer starts.
+
+| Group | Settings | Defaults |
+| --- | --- | --- |
+| Capture | `Width`, `Height`, `FrameRate`, `MinimumFrameRate`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`, `CursorSize` | 1920×1080, 30 fps. A stall longer than one frame at 20 fps is cut from the video and audio. 120 s of history. |
+| Video | `VideoRateControl` (constant bitrate, variable bitrate, constrained quality), `VideoKbps`, `VideoQuality` (0–63, constrained quality only), `VideoMinQuantizer`, `VideoMaxQuantizer`, `EncoderSpeed` (5–9), `EncoderThreads`, `KeyframeIntervalSeconds` | Constant 13.2 Mbps, speed 9 (fastest), a quarter of the CPU cores, a keyframe every 2 s |
+| Audio | `AudioKbps`, `AudioComplexity` (0–10) | 128 kbps, complexity 3 |
+| Frame pacing | `TargetFrameRate`, `DisableVSync`, `RunInBackground` | **Off.** The project's own settings are untouched. |
+
+Frame pacing is opt-in, because games usually set `Application.targetFrameRate` and vSync themselves. When it is on, each value is set while the recorder is buffering. Afterwards it is restored, but only if the game has not changed it since.
+
+### Input
+
+Hotkeys and the recorded cursor position use Rewired when `NRR_REWIRED` (or `REWIRED`) is defined, then the Input System package when it is enabled, and then the legacy Input Manager. Rewired ships as DLLs, so the package cannot detect it automatically. When the Editor finds Rewired without the define, it logs a reminder. To use your own input, set the component's keys to None and call `ToggleRecording`/`SaveRecent`, or set `ScreenRecorder.CursorPosition`.
 
 ### Recording indicator
 
@@ -65,7 +92,7 @@ The **Native Runtime Recorder** shortcuts (rebindable in Edit › Shortcuts) app
 | F9 | Start/stop recording the Scene view |
 | F10 | Save the recent history (when always recording) |
 
-**Window › Native Runtime Recorder** has buttons for these, the play mode recorder and the output folder. `SceneViewRecorder.Indicator` can be replaced in the same way as the game indicator.
+**Window › Native Runtime Recorder** has buttons for these, the play mode recorder and the output folder. It also holds the Scene view's `RecorderOptions`, which are saved per user (`SceneViewRecorder.Options`). **Always refresh while recording** (on by default) turns on the Scene view's Always Refresh while recording, so animated materials and effects move, then turns it back off. `SceneViewRecorder.Indicator` can be replaced in the same way as the game indicator.
 
 ## Play recordings
 
@@ -83,7 +110,7 @@ The audio plays through an `AudioSource` added to the same GameObject.
 
 The `NativeRuntimeRecorder.Upload` assembly uploads recordings to a service that implements the progressive upload protocol below. To remove it from a project entirely, add the scripting define `NRR_DISABLE_UPLOAD`.
 
-1. **Assets › Create › Native Runtime Recorder › Upload Settings**. Name the asset `NativeRuntimeRecorderUpload` and keep it in a `Resources` folder.
+1. Add **Native Runtime Recorder › Recording Uploader** to a GameObject in your first scene.
 2. Set the **Endpoint** and the **API Key** issued by the service. Without both, nothing is uploaded.
 3. Set the **App ID** with **Generate App ID** or **Use Unity Project ID**. It is sent with each upload and written into each recording as the `RECORDING_APP` tag, so the service can attribute videos to your game.
 
@@ -92,7 +119,7 @@ Uploads start once the player consents. The uploader then retries with backoff, 
 ```csharp
 using NativeRuntimeRecorder.Upload;
 
-var uploads = RecordingUploader.Instance;            // Created automatically when configured.
+var uploads = RecordingUploader.Instance;            // Configured by the component, or call Configure.
 uploads.ConsentRequested += recording => ShowConsentDialog(); // Then call uploads.SetConsent(bool).
 uploads.UploadAllowed = () => !InOnlineMatch;
 uploads.Changed += () => Refresh(uploads.Recordings); // Name, Path, Size, State, Progress, Hash.

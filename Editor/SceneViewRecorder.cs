@@ -16,6 +16,10 @@ namespace NativeRuntimeRecorder.Editor
     public static class SceneViewRecorder
     {
         const string AlwaysRecordingKey = "NativeRuntimeRecorder.SceneViewAlwaysRecording";
+        const string OptionsKey = "NativeRuntimeRecorder.SceneViewOptions";
+        const string AlwaysRefreshKey = "NativeRuntimeRecorder.SceneViewAlwaysRefresh";
+        static RecorderOptions options;
+        static SceneView refreshedView;
         static RecordingSession session;
         static RecordingCapture capture;
         static RecordingCursor cursor;
@@ -33,12 +37,36 @@ namespace NativeRuntimeRecorder.Editor
         public static SceneView View => view;
         /// <summary>Shows the recording state over the Scene view; replace it to use your own UI, or set null to hide it.</summary>
         public static IRecordingIndicator Indicator { get; set; } = new SceneViewIndicator();
-        /// <summary>Keeps a rolling two-minute Scene view history while in Edit Mode (saved per user).</summary>
+        /// <summary>
+        /// Scene view recording options, saved per user. Frame pacing options do not apply in Edit Mode.
+        /// Call <see cref="SaveOptions"/> after changing them; encoder settings apply when the next buffer starts.
+        /// </summary>
+        public static RecorderOptions Options
+        {
+            get
+            {
+                if (options != null) return options;
+                options = new RecorderOptions { AlwaysRecording = EditorPrefs.GetBool(AlwaysRecordingKey, false) };
+                var json = EditorPrefs.GetString(OptionsKey, "");
+                if (json.Length > 0) JsonUtility.FromJsonOverwrite(json, options);
+                return options;
+            }
+        }
+        public static void SaveOptions() => EditorPrefs.SetString(OptionsKey, JsonUtility.ToJson(Options));
+        /// <summary>Keeps a rolling history of the Scene view while in Edit Mode (saved per user).</summary>
         public static bool AlwaysRecording
         {
-            get => EditorPrefs.GetBool(AlwaysRecordingKey, false);
-            set => EditorPrefs.SetBool(AlwaysRecordingKey, value);
+            get => Options.AlwaysRecording;
+            set { Options.AlwaysRecording = value; SaveOptions(); }
         }
+        /// <summary>Turns on the Scene view's Always Refresh while recording, so animated materials and effects move (saved per user).</summary>
+        public static bool AlwaysRefresh
+        {
+            get => EditorPrefs.GetBool(AlwaysRefreshKey, true);
+            set => EditorPrefs.SetBool(AlwaysRefreshKey, value);
+        }
+        static string OutputDirectory => string.IsNullOrWhiteSpace(Options.OutputDirectory) ? ScreenRecorder.DefaultOutputDirectory() : Options.OutputDirectory;
+        static string FilePrefix => string.IsNullOrWhiteSpace(Options.FilePrefix) ? Application.productName : Options.FilePrefix;
 
         static SceneViewRecorder()
         {
@@ -56,13 +84,13 @@ namespace NativeRuntimeRecorder.Editor
         [Shortcut("Native Runtime Recorder/Save Recent Scene View", typeof(SceneView), KeyCode.F10)]
         static void SaveShortcut() => SaveRecent();
 
-        public static bool SaveRecent() => session != null && session.SaveRecent(Path.Combine(ScreenRecorder.DefaultOutputDirectory(), $"{Application.productName}-Editor-Recent-{DateTime.Now:yyyyMMdd-HHmmss-fff}.webm"));
+        public static bool SaveRecent() => session != null && session.SaveRecent(Path.Combine(OutputDirectory, $"{FilePrefix}-Editor-Recent-{DateTime.Now:yyyyMMdd-HHmmss-fff}.webm"));
 
         public static void Toggle(SceneView target)
         {
             if (IsRecording) { session.EndRecording(); if (!AlwaysRecording) session.Stop(); return; }
             if (target == null || EditorApplication.isPlayingOrWillChangePlaymode) return;
-            Start(target, Path.Combine(ScreenRecorder.DefaultOutputDirectory(), $"{Application.productName}-Editor-{DateTime.Now:yyyyMMdd-HHmmss-fff}.webm"));
+            Start(target, Path.Combine(OutputDirectory, $"{FilePrefix}-Editor-{DateTime.Now:yyyyMMdd-HHmmss-fff}.webm"));
         }
 
         public static bool Start(SceneView target, string path)
@@ -88,11 +116,21 @@ namespace NativeRuntimeRecorder.Editor
             }
             LastError = null;
             EncodedFrames = 0;
-            capture = new RecordingCapture(1920, 1080, 30);
-            cursor = new RecordingCursor();
+            var o = Options;
+            var threads = o.EncoderThreads > 0 ? o.EncoderThreads : RecorderOptions.DefaultThreads;
+            RecordingCapture.ValidateSettings(o.Width, o.Height, o.FrameRate, o.VideoKbps, threads, o.MinimumFrameRate);
+            var encoding = o.Encoding;
+            encoding.Validate();
+            capture = new RecordingCapture(o.Width, o.Height, o.FrameRate);
+            cursor = new RecordingCursor { Size = o.CursorSize };
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
-            session = new RecordingSession(Path.Combine(scratch, $"editor-buffer-{Guid.NewGuid():N}"), scratch, 1920, 1080, 30, RecordingSession.DefaultVideoKbps,
-                Mathf.Clamp(SystemInfo.processorCount / 4, 1, 8), AudioSettings.outputSampleRate, AudioSettings.dspTime, true);
+            session = new RecordingSession(Path.Combine(scratch, $"editor-buffer-{Guid.NewGuid():N}"), scratch, o.Width, o.Height, o.FrameRate, o.VideoKbps,
+                threads, AudioSettings.outputSampleRate, AudioSettings.dspTime, true, o.RecentSeconds, null, o.MinimumFrameRate, encoding);
+            if (AlwaysRefresh && !view.sceneViewState.alwaysRefresh)
+            {
+                view.sceneViewState.alwaysRefresh = true;
+                refreshedView = view;
+            }
             view.Repaint();
             return true;
         }
@@ -115,7 +153,7 @@ namespace NativeRuntimeRecorder.Editor
             // The pipeline has submitted the completed camera here. SceneView later clears this texture
             // to draw editor handles, so duringSceneGui is too late to capture the scene itself.
             capture.Capture(session, camera.targetTexture, cursor,
-                RecordingCursor.IsVisible && EditorWindow.mouseOverWindow == view ? pointer : null);
+                Options.RecordCursor && RecordingCursor.IsVisible && EditorWindow.mouseOverWindow == view ? pointer : null);
         }
 
         static void Update()
@@ -165,8 +203,15 @@ namespace NativeRuntimeRecorder.Editor
             if (state == PlayModeStateChange.ExitingEditMode || state == PlayModeStateChange.ExitingPlayMode) Cleanup();
         }
 
+        static void RestoreRefresh()
+        {
+            if (refreshedView != null) refreshedView.sceneViewState.alwaysRefresh = false;
+            refreshedView = null;
+        }
+
         static void Release()
         {
+            RestoreRefresh();
             session.Dispose();
             session = null;
             capture.Dispose();
@@ -179,6 +224,7 @@ namespace NativeRuntimeRecorder.Editor
         {
             if (session != null)
             {
+                RestoreRefresh();
                 session.Stop();
                 // Domain teardown must drain before its callbacks and native buffers disappear.
                 session.Dispose();

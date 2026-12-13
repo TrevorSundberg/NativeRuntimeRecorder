@@ -17,6 +17,7 @@ namespace NativeRuntimeRecorder
     {
         internal const int DefaultVideoKbps = 13200;
         internal const int DefaultRecentSeconds = 120;
+        internal const int DefaultMinimumFrameRate = 20;
 #if UNITY_EDITOR || UNITY_STANDALONE_WIN || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_ANDROID || UNITY_IOS
         internal static readonly bool PlatformSupported = true;
 #else
@@ -28,7 +29,7 @@ namespace NativeRuntimeRecorder
         internal const string NativeLibrary = "native_runtime_recorder";
 #endif
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_version();
-        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_create([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string tempDirectory, int width, int height, int fps, int kbps, int threads);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_create([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string tempDirectory, int width, int height, int fps, int kbps, int threads, ref EncoderSettings settings);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_error(IntPtr recorder);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_video(IntPtr recorder, IntPtr pixels, long microseconds, int duration);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_audio(IntPtr recorder, [In] float[] stereo);
@@ -47,7 +48,7 @@ namespace NativeRuntimeRecorder
 
         internal static void ValidateNativeVersion()
         {
-            if (nrr_version() != 2) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
+            if (nrr_version() != 3) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
         }
 
         internal sealed class Frame
@@ -105,6 +106,7 @@ namespace NativeRuntimeRecorder
         string manualPath;
         ProgressiveRecording manualRecording;
         readonly KeyValuePair<string, string>[] tags;
+        readonly EncoderSettings encoding;
         long manualStart;
         long nextExportUpdate;
         readonly float[] audio = new float[AudioCapacity * 2];
@@ -120,7 +122,7 @@ namespace NativeRuntimeRecorder
         double audioClockOffset;
         int submitted, consumed;
         int opusSamples;
-        const long MaximumFrameMicroseconds = 1000000 / 20;
+        readonly long MaximumFrameMicroseconds;
         const int JoinSamples = 240; // 5 ms at 48 kHz; soften cuts without changing pitch.
         long sourceVideoTimestamp = -1;
         internal long videoTimestamp, audioTimelineSamples;
@@ -136,8 +138,12 @@ namespace NativeRuntimeRecorder
         // A rolling session keeps recentSeconds of history and records manual ranges from it;
         // otherwise the whole session is written to path when it stops.
         internal RecordingSession(string path, string tempDirectory, int width, int height, int fps, int bitrate, int threads, int sampleRate, double dspTime,
-            bool rolling = false, int recentSeconds = DefaultRecentSeconds, KeyValuePair<string, string>[] tags = null)
+            bool rolling = false, int recentSeconds = DefaultRecentSeconds, KeyValuePair<string, string>[] tags = null, int minimumFrameRate = DefaultMinimumFrameRate,
+            EncoderSettings? encoding = null)
         {
+            this.encoding = encoding ?? EncoderSettings.Default;
+            // Stalls longer than one frame at minimumFrameRate are cut from the video and audio together.
+            MaximumFrameMicroseconds = 1000000 / minimumFrameRate;
             Rolling = rolling; this.recentSeconds = recentSeconds; this.tags = tags ?? Array.Empty<KeyValuePair<string, string>>();
             Path = path; this.tempDirectory = tempDirectory;
             this.width = width; this.height = height; this.fps = fps; this.bitrate = bitrate; this.threads = threads;
@@ -411,7 +417,8 @@ namespace NativeRuntimeRecorder
             {
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path));
                 Directory.CreateDirectory(tempDirectory);
-                encoder = nrr_create(temporaryPath, tempDirectory, width, height, fps, bitrate, threads);
+                var settings = encoding;
+                encoder = nrr_create(temporaryPath, tempDirectory, width, height, fps, bitrate, threads, ref settings);
                 if (encoder == IntPtr.Zero) throw new IOException("Could not create the WebM encoder or recording file.");
                 foreach (var tag in tags) Check(nrr_tag(encoder, tag.Key, tag.Value), encoder);
                 if (Rolling) nrr_retain(encoder, ulong.MaxValue, recentSeconds);

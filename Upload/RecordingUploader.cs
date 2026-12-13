@@ -39,8 +39,8 @@ namespace NativeRuntimeRecorder.Upload
     /// <summary>
     /// Consent-gated, resumable uploads of the recordings in <see cref="ScreenRecorder.OutputDirectory"/>. Manual recordings
     /// upload their sealed 8 MiB parts while still recording; other saved files upload after hashing. All network and file IO
-    /// runs off the main thread. Created automatically when <see cref="RecordingUploadSettings"/> are configured; otherwise
-    /// call <see cref="Configure"/>. Without an endpoint and API key nothing is uploaded.
+    /// runs off the main thread. Configure it with <see cref="RecordingUploaderComponent"/> or <see cref="Configure"/>;
+    /// without an endpoint and API key nothing is uploaded.
     /// </summary>
     [AddComponentMenu("")]
     public sealed class RecordingUploader : MonoBehaviour
@@ -104,13 +104,6 @@ namespace NativeRuntimeRecorder.Upload
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void ResetStatics() => instance = null;
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        static void Initialize()
-        {
-            var settings = RecordingUploadSettings.Load();
-            if (settings != null && settings.Configured) Instance.Configure(settings.Endpoint, settings.ApiKey, settings.AppId, settings.RequireConsent);
-        }
 
         void Awake()
         {

@@ -23,9 +23,10 @@ namespace NativeRuntimeRecorder.Tests
         }
 
         void Create(int sampleRate = 48000, string path = null, int frameRate = 30, bool rolling = false, int recentSeconds = RecordingSession.DefaultRecentSeconds,
-            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null)
+            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null, EncoderSettings? encoding = null)
         {
-            session = new RecordingSession(path ?? NewPath("ring") + ".webm", Directory, size, size, frameRate, bitrate, threads, sampleRate, 0, rolling, recentSeconds, tags);
+            session = new RecordingSession(path ?? NewPath("ring") + ".webm", Directory, size, size, frameRate, bitrate, threads, sampleRate, 0, rolling, recentSeconds, tags,
+                RecordingSession.DefaultMinimumFrameRate, encoding);
             Assert.That(SpinWait.SpinUntil(() => session.Ready || session.Finished, 5000), Is.True);
         }
 
@@ -106,6 +107,58 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(first.Timestamp, Is.EqualTo(0));
             Assert.That(first.State, Is.EqualTo(1));
             Assert.That(session.DroppedFrames, Is.EqualTo(1));
+        }
+
+        [Timeout(30000)]
+        [TestCase(VideoRateControl.ConstantBitrate), TestCase(VideoRateControl.VariableBitrate), TestCase(VideoRateControl.ConstrainedQuality)]
+        public void CompressionSettingsProduceDecodableRecordings(VideoRateControl rateControl)
+        {
+            var path = NewPath("compression") + ".webm";
+            var encoding = EncoderSettings.Default;
+            encoding.RateControl = (int)rateControl;
+            encoding.Quality = 20;
+            encoding.Speed = 6;
+            encoding.KeyframeMilliseconds = 500;
+            encoding.AudioKbps = 64;
+            encoding.AudioComplexity = 10;
+            encoding.Validate();
+            Create(path: path, size: 64, bitrate: 300, encoding: encoding);
+            var pixels = Gray(64);
+            var samples = new float[1600];
+            for (var i = 0; i < 60; ++i)
+            {
+                for (var n = 0; n < samples.Length; ++n) samples[n] = (float)Math.Sin((i * 1600 + n) * 2 * Math.PI * 440 / 48000) * .25f;
+                session.PushAudioAt(samples, 1, i / 30.0, 48000, i / 30.0);
+                Array.Fill(pixels, (byte)(i * 3), 0, 64 * 64);
+                Submit(i * 1000000L / 30, pixels);
+                WaitEncoded(i + 1);
+            }
+            WaitFinished();
+            Assert.That(session.Error, Is.Null);
+            var playback = new WebMPlayback(path);
+            try
+            {
+                Assert.That(SpinWait.SpinUntil(() => playback.Ready || playback.Error != null, 10000), Is.True);
+                Assert.That(playback.Error, Is.Null);
+                Assert.That((playback.Width, playback.Height, playback.HasAudio), Is.EqualTo((64, 64, true)));
+                Assert.That(playback.Duration, Is.EqualTo(2).Within(.2));
+            }
+            finally
+            {
+                playback.Dispose();
+                File.Delete(path);
+            }
+        }
+
+        [Test, Timeout(10000)]
+        public void InvalidCompressionSettingsAreRejected()
+        {
+            var encoding = EncoderSettings.Default;
+            encoding.Speed = 4;
+            Assert.Throws<ArgumentOutOfRangeException>(() => encoding.Validate());
+            Create(encoding: encoding);
+            Assert.That(SpinWait.SpinUntil(() => session.Finished, 5000), Is.True);
+            Assert.That(session.Error, Is.Not.Null, "The native encoder also rejects settings that skip managed validation.");
         }
 
         [Test, Timeout(30000)]

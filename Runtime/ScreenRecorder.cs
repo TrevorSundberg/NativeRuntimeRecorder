@@ -19,6 +19,8 @@ namespace NativeRuntimeRecorder
         static readonly WaitForEndOfFrame EndOfFrame = new();
         RecordingSession session;
         RecordingCapture capture;
+        // Stopped buffers still writing their files while a new recording runs.
+        readonly List<(RecordingSession session, RecordingCapture capture)> finalizing = new();
         readonly RecordingCursor cursor = new();
         RecordingAudioTap audioTap;
         AudioListener listener;
@@ -82,10 +84,32 @@ namespace NativeRuntimeRecorder
         public int Width { get; set; } = 1920;
         public int Height { get; set; } = 1080;
         public int FrameRate { get; set; } = 30;
+        /// <summary>Game stalls longer than one frame at this rate are cut from the video (and its audio), keeping recordings watchable.</summary>
+        public int MinimumFrameRate { get; set; } = RecordingSession.DefaultMinimumFrameRate;
         public int VideoKbps { get; set; } = RecordingSession.DefaultVideoKbps;
         /// <summary>libvpx threads; defaults to a quarter of the logical CPUs, 1-8.</summary>
         public int EncoderThreads { get; set; }
         public int RecentSeconds { get; set; } = RecordingSession.DefaultRecentSeconds;
+        public VideoRateControl VideoRateControl { get; set; }
+        /// <summary>Constrained quality level, 0-63; lower is better.</summary>
+        public int VideoQuality { get; set; } = EncoderSettings.DefaultQuality;
+        public int VideoMinQuantizer { get; set; } = EncoderSettings.DefaultMinQuantizer;
+        public int VideoMaxQuantizer { get; set; } = EncoderSettings.DefaultMaxQuantizer;
+        /// <summary>libvpx realtime speed, 5-9; 9 is fastest.</summary>
+        public int EncoderSpeed { get; set; } = EncoderSettings.DefaultSpeed;
+        public float KeyframeIntervalSeconds { get; set; } = EncoderSettings.DefaultKeyframeSeconds;
+        public int AudioKbps { get; set; } = EncoderSettings.DefaultAudioKbps;
+        /// <summary>Opus complexity, 0-10.</summary>
+        public int AudioComplexity { get; set; } = EncoderSettings.DefaultAudioComplexity;
+
+        // Frame pacing is opt-in. Each value the recorder changes is restored when the buffer stops,
+        // unless the game changed it in the meantime.
+        /// <summary>While buffering, sets <see cref="Application.targetFrameRate"/>; 0 leaves the project's setting alone.</summary>
+        public int TargetFrameRate { get; set; }
+        /// <summary>While buffering, sets <see cref="QualitySettings.vSyncCount"/> to 0 so <see cref="TargetFrameRate"/> applies.</summary>
+        public bool DisableVSync { get; set; }
+        /// <summary>While buffering, sets <see cref="Application.runInBackground"/>.</summary>
+        public bool RunInBackground { get; set; }
         public string OutputDirectory { get; set; }
         public string FilePrefix { get; set; }
 
@@ -95,9 +119,9 @@ namespace NativeRuntimeRecorder
         /// <summary>Overrides the pointer position (screen pixels, bottom-left origin); null hides it.</summary>
         public Func<Vector2?> CursorPosition { get; set; }
 
-        public bool IsBusy => session != null;
+        public bool IsBusy => session != null || finalizing.Count > 0;
         public bool IsRecording => session != null && session.ManualRecording && !session.Stopping && !session.Finished;
-        public bool IsFinalizing => session != null && (session.PendingExports > 0 || session.Stopping) && !session.Finished;
+        public bool IsFinalizing => finalizing.Count > 0 || session != null && (session.PendingExports > 0 || session.Stopping) && !session.Finished;
         public bool IsBuffering => session != null && !session.Stopping && !session.Finished;
         public string LastPath { get; private set; }
         public string LastError { get; private set; }
@@ -118,7 +142,7 @@ namespace NativeRuntimeRecorder
         {
             if (instance != null) throw new InvalidOperationException("Only one ScreenRecorder is allowed.");
             instance = this;
-            EncoderThreads = Mathf.Clamp(SystemInfo.processorCount / 4, 1, 8);
+            EncoderThreads = RecorderOptions.DefaultThreads;
             OutputDirectory = DefaultOutputDirectory();
             FilePrefix = Application.productName;
             DontDestroyOnLoad(gameObject);
@@ -130,9 +154,69 @@ namespace NativeRuntimeRecorder
         /// <summary>Starts a recording in <see cref="OutputDirectory"/>.</summary>
         public bool StartRecording() => StartRecordingTo(Path.Combine(OutputDirectory, $"{FilePrefix}-{DateTime.Now:yyyyMMdd-HHmmss-fff}.webm"));
 
+        /// <summary>Applies every option. Encoder settings take effect when the next buffer starts.</summary>
+        public void Apply(RecorderOptions settings)
+        {
+            AlwaysRecording = settings.AlwaysRecording;
+            Width = settings.Width; Height = settings.Height;
+            FrameRate = settings.FrameRate; MinimumFrameRate = settings.MinimumFrameRate;
+            VideoKbps = settings.VideoKbps; RecentSeconds = settings.RecentSeconds;
+            EncoderThreads = settings.EncoderThreads > 0 ? settings.EncoderThreads : RecorderOptions.DefaultThreads;
+            OutputDirectory = string.IsNullOrWhiteSpace(settings.OutputDirectory) ? DefaultOutputDirectory() : settings.OutputDirectory;
+            FilePrefix = string.IsNullOrWhiteSpace(settings.FilePrefix) ? Application.productName : settings.FilePrefix;
+            RecordCursor = settings.RecordCursor; CursorSize = settings.CursorSize;
+            VideoRateControl = settings.VideoRateControl; VideoQuality = settings.VideoQuality;
+            VideoMinQuantizer = settings.VideoMinQuantizer; VideoMaxQuantizer = settings.VideoMaxQuantizer;
+            EncoderSpeed = settings.EncoderSpeed; KeyframeIntervalSeconds = settings.KeyframeIntervalSeconds;
+            AudioKbps = settings.AudioKbps; AudioComplexity = settings.AudioComplexity;
+            TargetFrameRate = settings.TargetFrameRate; DisableVSync = settings.DisableVSync; RunInBackground = settings.RunInBackground;
+        }
+
+        EncoderSettings Encoding => new()
+        {
+            RateControl = (int)VideoRateControl, Quality = VideoQuality, MinQuantizer = VideoMinQuantizer, MaxQuantizer = VideoMaxQuantizer,
+            Speed = EncoderSpeed, KeyframeMilliseconds = (int)(KeyframeIntervalSeconds * 1000), AudioKbps = AudioKbps, AudioComplexity = AudioComplexity,
+        };
+
+        int setFrameRate = -2, previousFrameRate, setVSync = -1, previousVSync;
+        bool setRunInBackground, previousRunInBackground;
+
+        void ApplyPacing()
+        {
+            if (TargetFrameRate > 0)
+            {
+                previousFrameRate = Application.targetFrameRate;
+                Application.targetFrameRate = setFrameRate = TargetFrameRate;
+            }
+            if (DisableVSync)
+            {
+                previousVSync = QualitySettings.vSyncCount;
+                QualitySettings.vSyncCount = setVSync = 0;
+            }
+            if (RunInBackground)
+            {
+                previousRunInBackground = Application.runInBackground;
+                Application.runInBackground = setRunInBackground = true;
+            }
+        }
+
+        void RestorePacing()
+        {
+            if (setFrameRate != -2 && Application.targetFrameRate == setFrameRate) Application.targetFrameRate = previousFrameRate;
+            if (setVSync != -1 && QualitySettings.vSyncCount == setVSync) QualitySettings.vSyncCount = previousVSync;
+            if (setRunInBackground && Application.runInBackground) Application.runInBackground = previousRunInBackground;
+            setFrameRate = -2; setVSync = -1; setRunInBackground = false;
+        }
+
         public bool StartRecordingTo(string path)
         {
-            if (IsRecording || session != null && (session.Stopping || session.Finished)) return false;
+            if (IsRecording) return false;
+            if (session != null && (session.Stopping || session.Finished))
+            {
+                // The previous recording keeps finalizing in the background; start a fresh buffer now.
+                finalizing.Add((session, capture));
+                session = null; capture = null;
+            }
             if (session == null && !StartBuffer()) return false;
             LastPath = Path.GetFullPath(path);
             var recording = session.BeginRecording(LastPath);
@@ -153,11 +237,17 @@ namespace NativeRuntimeRecorder
                 Fail(error);
                 return false;
             }
-            RecordingCapture.ValidateSettings(Width, Height, FrameRate, VideoKbps, EncoderThreads);
+            RecordingCapture.ValidateSettings(Width, Height, FrameRate, VideoKbps, EncoderThreads, MinimumFrameRate);
+            var encoding = Encoding;
+            encoding.Validate();
             capture = new RecordingCapture(Width, Height, FrameRate);
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
             session = new RecordingSession(Path.Combine(scratch, $"buffer-{Guid.NewGuid():N}"), scratch, Width, Height, FrameRate, VideoKbps, EncoderThreads,
-                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, new List<KeyValuePair<string, string>>(Tags).ToArray());
+                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, new List<KeyValuePair<string, string>>(Tags).ToArray(), MinimumFrameRate, encoding);
+            RestorePacing();
+            ApplyPacing();
+            // Search again so the listener's tap feeds this buffer.
+            listener = null;
             nextListenerSearch = 0;
             return true;
         }
@@ -199,6 +289,16 @@ namespace NativeRuntimeRecorder
 
         void Update()
         {
+            for (var i = finalizing.Count - 1; i >= 0; --i)
+            {
+                var (stopped, stoppedCapture) = finalizing[i];
+                Drain(stopped);
+                if (!stopped.Finished || !stopped.ReadbacksComplete) continue;
+                if (stopped.Error != null) Fail(stopped.Error);
+                stopped.Dispose(); stoppedCapture.Dispose();
+                finalizing.RemoveAt(i);
+            }
+            if (quitPending && session == null && finalizing.Count == 0) { Application.Quit(); return; }
             if (!AlwaysRecording) captureFailed = false;
             if (session == null && AlwaysRecording && !captureFailed) StartBuffer();
             if (session == null) return;
@@ -211,17 +311,7 @@ namespace NativeRuntimeRecorder
             }
             if (!AlwaysRecording && !session.ManualRecording) session.Stop();
             var finished = session.Finished && session.ReadbacksComplete;
-            while (session.Saved.TryDequeue(out var saved))
-            {
-                LastPath = saved.Path; LastError = saved.Error;
-                if (saved.Error != null) Fail(saved.Error);
-                else
-                {
-                    Status.ShowSaved(saved.Path, Time.realtimeSinceStartupAsDouble);
-                    Debug.Log($"Recording saved: {saved.Path}");
-                    Saved?.Invoke(saved.Path);
-                }
-            }
+            Drain(session);
             DroppedFrames = session.DroppedFrames;
             SkippedFrames = session.SkippedFrames;
             EncodedFrames = session.EncodedFrames;
@@ -236,7 +326,22 @@ namespace NativeRuntimeRecorder
                 Fail(session.Error);
             }
             ReleaseSession();
-            if (quitPending) Application.Quit();
+            if (quitPending && finalizing.Count == 0) Application.Quit();
+        }
+
+        void Drain(RecordingSession source)
+        {
+            while (source.Saved.TryDequeue(out var saved))
+            {
+                LastPath = saved.Path; LastError = saved.Error;
+                if (saved.Error != null) Fail(saved.Error);
+                else
+                {
+                    Status.ShowSaved(saved.Path, Time.realtimeSinceStartupAsDouble);
+                    Debug.Log($"Recording saved: {saved.Path}");
+                    Saved?.Invoke(saved.Path);
+                }
+            }
         }
 
         void Fail(string error)
@@ -250,7 +355,7 @@ namespace NativeRuntimeRecorder
         Vector2? Pointer()
         {
             if (!RecordCursor || !RecordingCursor.IsVisible || !Application.isFocused) return null;
-            var pointer = CursorPosition != null ? CursorPosition() : RecordingCursor.MousePosition();
+            var pointer = CursorPosition != null ? CursorPosition() : RecorderInput.PointerPosition();
             return pointer is { x: >= 0, y: >= 0 } p && p.x < Screen.width && p.y < Screen.height ? p : null;
         }
 
@@ -271,14 +376,15 @@ namespace NativeRuntimeRecorder
         // Quitting waits for the background workers to finalize open files.
         bool WantsToQuit()
         {
-            if (session == null) return true;
+            if (session == null && finalizing.Count == 0) return true;
             quitPending = true;
-            session.Stop();
+            session?.Stop();
             return false;
         }
 
         void ReleaseSession()
         {
+            RestorePacing();
             if (audioTap != null) audioTap.Session = null;
             session.Dispose();
             session = null;
@@ -290,6 +396,8 @@ namespace NativeRuntimeRecorder
         {
             Application.wantsToQuit -= WantsToQuit;
             if (session != null) ReleaseSession();
+            foreach (var (stopped, stoppedCapture) in finalizing) { stopped.Dispose(); stoppedCapture.Dispose(); }
+            finalizing.Clear();
             cursor.Dispose();
             if (instance == this) instance = null;
         }
