@@ -1,0 +1,147 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using UnityEngine;
+
+namespace NativeRuntimeRecorder
+{
+    // One worker owns file IO and VP9/Opus decoding. The main thread uploads retained
+    // planes; Unity's audio thread only consumes a bounded PCM ring, never file IO.
+    internal sealed class WebMPlayback : IDisposable
+    {
+        const string Library = RecordingSession.NativeLibrary;
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_playback_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+            out int status, out int width, out int height, out double duration, out int audio, StringBuilder error, int capacity);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_playback_frame(IntPtr decoder, double time, IntPtr pixels);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern void nrr_playback_seek(IntPtr decoder);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_playback_audio(IntPtr decoder, long start, [Out] float[] stereo, int frames);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_playback_error(IntPtr decoder);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] static extern void nrr_playback_close(IntPtr decoder);
+
+        readonly object gate = new();
+        readonly object audioGate = new();
+        readonly Thread worker;
+        readonly string path;
+        readonly float[] ring = new float[131072], audioBlock = new float[4096];
+        int read, write, count, generation, completedGeneration = -1;
+        bool stopping, requested = true, frameReady;
+        double requestedTime;
+        byte[] pixels;
+        GCHandle pinned;
+        IntPtr pointer;
+        internal int Width { get; private set; }
+        internal int Height { get; private set; }
+        internal double Duration { get; private set; }
+        internal bool HasAudio { get; private set; }
+        internal volatile bool Ready, Unsupported;
+        internal volatile string Error;
+        internal int AudioUnderruns { get; private set; }
+
+        internal WebMPlayback(string path)
+        {
+            this.path = path;
+            worker = new Thread(Run) { IsBackground = true, Name = "WebM playback", Priority = System.Threading.ThreadPriority.BelowNormal };
+            worker.Start();
+        }
+        internal void Request(double time)
+        {
+            lock (gate) { requestedTime = time; requested = true; Monitor.Pulse(gate); }
+        }
+        internal void Seek(double time)
+        {
+            lock (gate) { ++generation; Ready = false; frameReady = false; requestedTime = time; requested = true; Monitor.Pulse(gate); }
+        }
+        internal bool Upload(Texture2D y, Texture2D u, Texture2D v)
+        {
+            lock (gate)
+            {
+                if (!frameReady || completedGeneration != generation) return false;
+                var luma = Width * Height;
+                var chroma = ((Width + 1) / 2) * ((Height + 1) / 2);
+                y.LoadRawTextureData(pointer, luma); u.LoadRawTextureData(pointer + luma, chroma); v.LoadRawTextureData(pointer + luma + chroma, chroma);
+                y.Apply(false, false); u.Apply(false, false); v.Apply(false, false);
+                frameReady = false;
+                return true;
+            }
+        }
+        internal void ReadAudio(float[] data)
+        {
+            lock (audioGate)
+            {
+                var length = Math.Min(count, data.Length);
+                var first = Math.Min(length, ring.Length - read);
+                Array.Copy(ring, read, data, 0, first);
+                Array.Copy(ring, 0, data, first, length - first);
+                read = (read + length) % ring.Length; count -= length;
+                if (length < data.Length) { Array.Clear(data, length, data.Length - length); ++AudioUnderruns; }
+            }
+        }
+        void Run()
+        {
+            IntPtr decoder = IntPtr.Zero;
+            try
+            {
+                var error = new StringBuilder(512);
+                decoder = nrr_playback_open(path, out var status, out var width, out var height, out var duration, out var audio, error, error.Capacity);
+                if (status == 2) { Unsupported = true; return; }
+                if (decoder == IntPtr.Zero) throw new InvalidOperationException(error.ToString());
+                Width = width; Height = height; Duration = duration; HasAudio = audio != 0;
+                pixels = new byte[width * height + ((width + 1) / 2) * ((height + 1) / 2) * 2];
+                pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned); pointer = pinned.AddrOfPinnedObject();
+                long audioSample = 0;
+                var currentGeneration = -1;
+                while (true)
+                {
+                    double time; int nextGeneration; bool decodeFrame;
+                    lock (gate)
+                    {
+                        while (!stopping && !requested) Monitor.Wait(gate);
+                        if (stopping) return;
+                        requested = false; time = requestedTime; nextGeneration = generation; decodeFrame = !frameReady;
+                        if (nextGeneration != currentGeneration) decodeFrame = true;
+                    }
+                    if (currentGeneration != nextGeneration)
+                    {
+                        currentGeneration = nextGeneration; audioSample = (long)(time * 48000);
+                        nrr_playback_seek(decoder);
+                        lock (audioGate) { read = write = count = 0; }
+                    }
+                    // Upload owns the same frame buffer only while frameReady is true.
+                    var frame = decodeFrame ? nrr_playback_frame(decoder, time, pointer) : 2;
+                    if (frame == 0) throw new InvalidOperationException(Marshal.PtrToStringAnsi(nrr_playback_error(decoder)));
+                    if (HasAudio)
+                        while (true)
+                        {
+                            lock (audioGate) if (count >= 48000) break; // Half a second ahead, fixed memory.
+                            lock (gate) if (stopping || generation != currentGeneration) break;
+                            if (nrr_playback_audio(decoder, audioSample, audioBlock, audioBlock.Length / 2) == 0)
+                                throw new InvalidOperationException(Marshal.PtrToStringAnsi(nrr_playback_error(decoder)));
+                            audioSample += audioBlock.Length / 2;
+                            lock (audioGate)
+                            {
+                                var first = Math.Min(audioBlock.Length, ring.Length - write);
+                                Array.Copy(audioBlock, 0, ring, write, first);
+                                Array.Copy(audioBlock, first, ring, 0, audioBlock.Length - first);
+                                write = (write + audioBlock.Length) % ring.Length; count += audioBlock.Length;
+                            }
+                        }
+                    lock (gate)
+                        if (generation == currentGeneration)
+                        {
+                            if (frame == 1) frameReady = true;
+                            completedGeneration = currentGeneration; Ready = true;
+                        }
+                }
+            }
+            catch (Exception error) { Error = error.Message; }
+            finally { if (decoder != IntPtr.Zero) nrr_playback_close(decoder); }
+        }
+        public void Dispose()
+        {
+            lock (gate) { stopping = true; Monitor.Pulse(gate); }
+            worker.Join();
+            if (pinned.IsAllocated) pinned.Free();
+        }
+    }
+}

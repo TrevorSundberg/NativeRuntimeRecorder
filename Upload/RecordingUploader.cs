@@ -1,0 +1,526 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Unity.Profiling;
+using UnityEngine;
+
+namespace NativeRuntimeRecorder.Upload
+{
+    public enum UploadState { Private, Recording, WaitingToSync, Preparing, Uploading, Validating, Synced, Rejected, WaitingToRetry, Paused, WaitingToSave }
+
+    /// <summary>One local recording and its cloud state. Main thread only.</summary>
+    public sealed class RecordingUpload
+    {
+        public string Name { get; internal set; }
+        public string Path { get; internal set; }
+        public long Size { get; internal set; }
+        public DateTime Modified => new(modified, DateTimeKind.Utc);
+        public UploadState State { get; internal set; } = UploadState.Private;
+        /// <summary>Upload progress from 0 to 1.</summary>
+        public float Progress { get; internal set; }
+        /// <summary>SHA-256 of the finished file, once hashed for upload.</summary>
+        public string Hash { get; internal set; } = "";
+        internal long modified;
+        internal double retryAt;
+        internal int failures;
+        internal ProgressiveRecording source;
+        internal string uploadId;
+        internal bool sessionKnown;
+        internal readonly HashSet<int> received = new();
+    }
+
+    /// <summary>
+    /// Consent-gated, resumable uploads of the recordings in <see cref="ScreenRecorder.OutputDirectory"/>. Manual recordings
+    /// upload their sealed 8 MiB parts while still recording; other saved files upload after hashing. All network and file IO
+    /// runs off the main thread. Created automatically when <see cref="RecordingUploadSettings"/> are configured; otherwise
+    /// call <see cref="Configure"/>. Without an endpoint and API key nothing is uploaded.
+    /// </summary>
+    [AddComponentMenu("")]
+    public sealed class RecordingUploader : MonoBehaviour
+    {
+        /// <summary>Tag written into recordings so the service can tell which app made them.</summary>
+        public const string AppTag = "RECORDING_APP";
+        const int UploadPartSize = ProgressiveRecording.PartSize;
+        static RecordingUploader instance;
+        public static RecordingUploader Instance
+        {
+            get { if (instance == null) new GameObject("Recording Uploader").AddComponent<RecordingUploader>(); return instance; }
+        }
+        /// <summary>The uploader if one exists, without creating it.</summary>
+        public static RecordingUploader Existing => instance;
+
+        /// <summary>Raised when the list or any recording's state or progress changes.</summary>
+        public event Action Changed;
+        /// <summary>Raised when a recording is saved and the player was never asked for consent. Show UI, then call <see cref="SetConsent"/>.</summary>
+        public event Action<RecordingUpload> ConsentRequested;
+        /// <summary>Optional condition that pauses uploads while false (for example during online matches).</summary>
+        public Func<bool> UploadAllowed { get; set; }
+        public IReadOnlyList<RecordingUpload> Recordings => entries;
+        public bool Configured => !string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(apiKey);
+        public bool Consent => !requireConsent || state.consent;
+        public bool ConsentAsked => !requireConsent || state.consentAsked;
+        public string AppId => appId;
+        public string Directory => directory;
+
+        sealed class CloudError : HttpRequestException
+        {
+            public readonly int Status;
+            public CloudError(int status) : base("Cloud returned HTTP " + status + ". The upload will retry.") => Status = status;
+        }
+        [Serializable] sealed class FileState { public string name, uploadId, hash; public long size, modified; }
+        [Serializable] sealed class SavedState
+        {
+            public string clientId;
+            public bool consent, consentAsked;
+            public List<FileState> files = new();
+            public List<string> synced = new(), rejected = new();
+        }
+        [Serializable] sealed class Status
+        {
+            public bool complete, validating;
+            public int chunkSize, nextPart, parallelParts;
+            public int[] uploadedParts;
+            public long size;
+        }
+        sealed class UploadProgress { internal long Bytes; }
+
+        readonly List<RecordingUpload> entries = new();
+        readonly HttpClient http = new() { Timeout = TimeSpan.FromMinutes(30) };
+        readonly UploadProgress uploadProgress = new();
+        SavedState state = new();
+        string statePath, directory, endpoint = "", apiKey = "", appId = "";
+        bool requireConsent = true;
+        CancellationTokenSource transfer, validationTransfer;
+        bool running, scanning, rescan, lastEligible, progressiveAvailable = true;
+        double nextScan, nextProgress;
+        RecordingUpload uploading, checking;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => instance = null;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        static void Initialize()
+        {
+            var settings = RecordingUploadSettings.Load();
+            if (settings != null && settings.Configured) Instance.Configure(settings.Endpoint, settings.ApiKey, settings.AppId, settings.RequireConsent);
+        }
+
+        void Awake()
+        {
+            instance = this;
+            DontDestroyOnLoad(gameObject);
+            statePath = System.IO.Path.Combine(Application.persistentDataPath, "NativeRuntimeRecorder", "uploads.json");
+            if (File.Exists(statePath)) state = JsonUtility.FromJson<SavedState>(File.ReadAllText(statePath));
+            if (string.IsNullOrEmpty(state.clientId)) { state.clientId = Guid.NewGuid().ToString("N"); Save(); }
+            directory = ScreenRecorder.DefaultOutputDirectory();
+            ScreenRecorder.Created += Attach;
+            if (ScreenRecorder.Existing != null) Attach(ScreenRecorder.Existing);
+        }
+
+        /// <summary>Sets the service. An empty endpoint or key disables uploading.</summary>
+        public void Configure(string endpoint, string apiKey, string appId = "", bool requireConsent = true)
+        {
+            this.endpoint = endpoint?.Trim().TrimEnd('/') ?? ""; this.apiKey = apiKey?.Trim() ?? ""; this.appId = appId?.Trim() ?? "";
+            this.requireConsent = requireConsent;
+            // Unity's Mono HttpClient uses HttpWebRequest: three parts plus a status request.
+            if (Configured) ServicePointManager.FindServicePoint(new Uri(this.endpoint)).ConnectionLimit = 4;
+            if (ScreenRecorder.Existing != null) Attach(ScreenRecorder.Existing);
+            lastEligible = !Eligible;
+            Refresh();
+        }
+
+        void Attach(ScreenRecorder recorder)
+        {
+            recorder.RecordingStarted -= RecordingStarted; recorder.Saved -= RecordingSaved;
+            recorder.RecordingStarted += RecordingStarted; recorder.Saved += RecordingSaved;
+            if (appId.Length > 0) recorder.Tags[AppTag] = appId;
+        }
+
+        public void SetConsent(bool allowed)
+        {
+            state.consent = allowed; state.consentAsked = true; Save();
+            if (!allowed) { transfer?.Cancel(); validationTransfer?.Cancel(); }
+            foreach (var entry in entries)
+                if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected) entry.State = Consent ? UploadState.WaitingToSync : UploadState.Private;
+            lastEligible = !Eligible;
+            Publish();
+        }
+
+        bool InDirectory(string path) => System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)) == System.IO.Path.GetFullPath(directory);
+
+        void RecordingStarted(ProgressiveRecording source)
+        {
+            SyncDirectory();
+            if (!InDirectory(source.Path)) return;
+            var entry = new RecordingUpload
+            {
+                Name = System.IO.Path.GetFileName(source.Path), Path = source.Path, source = source,
+                uploadId = progressiveAvailable ? Guid.NewGuid().ToString("N") : null,
+                State = Consent ? UploadState.Recording : UploadState.Private,
+            };
+            FileRecord(entry.Name).uploadId = entry.uploadId; Save();
+            entries.Insert(0, entry);
+            Publish();
+        }
+
+        void RecordingSaved(string path)
+        {
+            SyncDirectory();
+            Refresh();
+            if (ConsentAsked || !InDirectory(path)) return;
+            var entry = entries.Find(value => value.Path == path);
+            if (entry != null) ConsentRequested?.Invoke(entry);
+        }
+
+        static bool ReadyToUpload(RecordingUpload entry)
+        {
+            if (entry.source == null || entry.source.IsCompleted) return true;
+            if (entry.source.FailedError != null || entry.uploadId == null) return false;
+            return entry.source.Sealed / UploadPartSize > entry.received.Count + 1;
+        }
+
+        bool Eligible => Configured && Consent && (UploadAllowed?.Invoke() ?? true);
+
+        /// <summary>Rescans the recording directory.</summary>
+        public async void Refresh()
+        {
+            if (scanning) { rescan = true; return; }
+            scanning = true;
+            try
+            {
+                var folder = directory;
+                var files = await Task.Run(() => System.IO.Directory.Exists(folder) ? new DirectoryInfo(folder).GetFiles("*.webm") : Array.Empty<FileInfo>());
+                if (this == null) return;
+                var found = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var file in files)
+                {
+                    // Exports appear as .webm only after atomic finalization.
+                    if (file.Length == 0) continue;
+                    found.Add(file.FullName);
+                    var entry = entries.Find(value => value.Path == file.FullName);
+                    if (entry?.source != null)
+                    {
+                        entry.Size = file.Length; entry.modified = file.LastWriteTimeUtc.Ticks;
+                        continue;
+                    }
+                    if (entry != null && entry.Size == file.Length && entry.modified == file.LastWriteTimeUtc.Ticks) continue;
+                    if (entry != null) entries.Remove(entry);
+                    var saved = FileRecord(file.Name);
+                    entry = new RecordingUpload
+                    {
+                        Name = file.Name, Path = file.FullName, Size = file.Length, modified = file.LastWriteTimeUtc.Ticks,
+                        State = Consent ? UploadState.WaitingToSync : UploadState.Private, uploadId = saved.uploadId,
+                    };
+                    // A cached hash is keyed by identity and immutable size/time; the service still verifies it.
+                    if (saved.size == entry.Size && saved.modified == entry.modified && saved.hash?.Length == 64)
+                    {
+                        entry.Hash = saved.hash;
+                        if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; }
+                        else if (state.rejected.Contains(entry.Hash)) entry.State = UploadState.Rejected;
+                    }
+                    entries.Add(entry);
+                }
+                entries.RemoveAll(entry => (entry.source == null || entry.source.IsCompleted) && !found.Contains(entry.Path));
+                entries.Sort((a, b) => b.modified.CompareTo(a.modified));
+                Publish();
+            }
+            catch (Exception error) { if (this != null) Warn("library", error); }
+            finally { scanning = false; if (rescan && this != null) { rescan = false; Refresh(); } }
+        }
+
+        // Follows the recorder's OutputDirectory, which games may change at any time.
+        void SyncDirectory()
+        {
+            var recorder = ScreenRecorder.Existing;
+            if (recorder == null || recorder.OutputDirectory == directory) return;
+            directory = recorder.OutputDirectory;
+            Refresh();
+        }
+
+        static readonly ProfilerMarker UpdateMarker = new("NativeRuntimeRecorder.Upload");
+
+        void Update()
+        {
+            using var scope = UpdateMarker.Auto();
+            SyncDirectory();
+            if (uploading != null && Time.realtimeSinceStartupAsDouble >= nextProgress)
+            {
+                nextProgress = Time.realtimeSinceStartupAsDouble + .25;
+                var progress = (float)Math.Min(1, (double)Interlocked.Read(ref uploadProgress.Bytes) / Math.Max(1, uploading.Size));
+                if (progress != uploading.Progress) { uploading.Progress = progress; Publish(); }
+            }
+            var eligible = Eligible;
+            if (!eligible) { transfer?.Cancel(); validationTransfer?.Cancel(); }
+            if (eligible != lastEligible)
+            {
+                lastEligible = eligible;
+                foreach (var entry in entries)
+                    if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Uploading)
+                    {
+                        if (eligible && entry.State != UploadState.Validating) entry.retryAt = 0;
+                        entry.State = !Consent ? UploadState.Private : eligible ? (entry.source != null && !entry.source.IsCompleted ? UploadState.Recording : UploadState.WaitingToSync) : UploadState.Paused;
+                    }
+                Publish();
+            }
+            if (!eligible || scanning) return;
+            var now = Time.realtimeSinceStartupAsDouble;
+            if (checking == null)
+            {
+                var pending = entries.Find(entry => entry.State == UploadState.Validating && entry.retryAt <= now);
+                if (pending != null) Upload(pending, true);
+            }
+            if (running) return;
+            if (now >= nextScan) { nextScan = now + 60; Refresh(); return; }
+            var next = entries.Find(entry => entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Validating &&
+                entry != checking && ReadyToUpload(entry) && entry.retryAt <= now);
+            if (next != null) Upload(next);
+        }
+
+        async void Upload(RecordingUpload entry, bool checkOnly = false)
+        {
+            var operation = CancellationTokenSource.CreateLinkedTokenSource(destroyCancellationToken);
+            if (checkOnly) { checking = entry; validationTransfer = operation; }
+            else { running = true; transfer = operation; }
+            var cancellation = operation.Token;
+            try
+            {
+                if (!checkOnly) { entry.State = UploadState.Preparing; Publish(); }
+                RequireEligible(cancellation);
+                var growing = entry.source != null && !entry.source.IsCompleted;
+                if (!growing && entry.source != null)
+                {
+                    var file = new FileInfo(entry.Path);
+                    entry.Size = file.Length; entry.modified = file.LastWriteTimeUtc.Ticks;
+                }
+                // Finalized files stay write-locked through hashing and transfer; the native writer
+                // guarantees that sealed ranges of a growing file never change.
+                using var stream = growing ? null : new FileStream(entry.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 128 * 1024, true);
+                if (stream != null && stream.Length != entry.Size) { Refresh(); return; }
+                if (!growing && entry.Hash.Length == 0)
+                {
+                    entry.Hash = await Task.Run(() => Hash(stream, cancellation), cancellation);
+                    cancellation.ThrowIfCancellationRequested();
+                    var saved = FileRecord(entry.Name);
+                    saved.hash = entry.Hash; saved.size = entry.Size; saved.modified = entry.modified; Save();
+                }
+                if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; return; }
+                RequireEligible(cancellation);
+                var route = "/api/videos/" + (entry.uploadId != null && !checkOnly ? "uploads/" + entry.uploadId : entry.Hash);
+                var status = entry.sessionKnown && !checkOnly
+                    ? new Status { chunkSize = UploadPartSize, nextPart = 1, parallelParts = 3, uploadedParts = new List<int>(entry.received).ToArray() }
+                    : await Request(HttpMethod.Post, route + "/upload", Json(UploadBody(entry.Name, entry.uploadId == null || checkOnly ? entry.Size : 0)), cancellation);
+                if (!status.complete && !status.validating)
+                {
+                    // Expired staging rejoins the ordinary resumable outbox.
+                    if (checkOnly) { entry.State = UploadState.WaitingToSync; entry.retryAt = 0; return; }
+                    var chunkSize = status.chunkSize;
+                    if ((entry.uploadId != null && chunkSize != UploadPartSize) || chunkSize < 5 * 1024 * 1024 || chunkSize > 16 * 1024 * 1024)
+                        throw new InvalidDataException("Invalid cloud chunk size.");
+                    var part = status.nextPart;
+                    var available = growing ? entry.source.Sealed : entry.Size;
+                    var partCount = (int)((available + chunkSize - 1) / chunkSize);
+                    if (growing) entry.Size = available;
+                    if (part < 1 || part > partCount + 1) throw new InvalidDataException("Invalid cloud upload position.");
+                    var received = new HashSet<int>();
+                    if (status.uploadedParts != null && status.uploadedParts.Length > 0)
+                        foreach (var number in status.uploadedParts)
+                            if (number < 1 || number > partCount || !received.Add(number)) throw new InvalidDataException("Invalid cloud part receipt.");
+                    for (var number = 1; number < part; ++number) received.Add(number);
+                    entry.received.Clear(); entry.received.UnionWith(received); entry.sessionKnown = true;
+                    long acknowledged = 0;
+                    foreach (var number in received) acknowledged += Math.Min(chunkSize, entry.Size - (long)(number - 1) * chunkSize);
+                    Interlocked.Exchange(ref uploadProgress.Bytes, acknowledged);
+                    entry.State = UploadState.Uploading; entry.Progress = (float)((double)acknowledged / Math.Max(1, entry.Size)); uploading = entry; Publish();
+                    var concurrency = Math.Clamp(status.parallelParts, 1, 3);
+                    var nextPart = growing ? 1 : 0; // Part one holds headers that change until the file is finalized.
+                    var sourcePath = growing ? entry.source.PartialPath : entry.Path;
+                    async Task SendParts()
+                    {
+                        while (true)
+                        {
+                            var number = Interlocked.Increment(ref nextPart);
+                            if (number > partCount) return;
+                            if (received.Contains(number)) continue;
+                            var offset = (long)(number - 1) * chunkSize;
+                            await Request(HttpMethod.Put, route + "/parts/" + number,
+                                new UploadContent(sourcePath, offset, Math.Min(chunkSize, available - offset), uploadProgress, cancellation), cancellation).ConfigureAwait(false);
+                            lock (entry.received) entry.received.Add(number);
+                        }
+                    }
+                    await Task.Run(async () =>
+                    {
+                        var tasks = new Task[concurrency];
+                        for (var worker = 0; worker < tasks.Length; ++worker) tasks[worker] = SendParts();
+                        await Task.WhenAll(tasks).ConfigureAwait(false);
+                    }, cancellation);
+                    uploading = null;
+                    if (growing) { entry.State = UploadState.Recording; return; }
+                    entry.Progress = 1;
+                    RequireEligible(cancellation);
+                    status = await Request(HttpMethod.Post, route + "/complete", Json("{\"hash\":\"" + entry.Hash + "\",\"size\":" + entry.Size + "}"), cancellation);
+                }
+                if (status.validating)
+                {
+                    entry.State = UploadState.Validating; entry.Progress = 1;
+                    entry.retryAt = Time.realtimeSinceStartupAsDouble + 3;
+                    return;
+                }
+                if (!status.complete || status.size != entry.Size) throw new InvalidDataException("Cloud did not confirm the video.");
+                state.synced.Add(entry.Hash); Save();
+                entry.State = UploadState.Synced; entry.Progress = 1; entry.failures = 0;
+            }
+            // HttpClient disposal can surface a different exception while shutting down.
+            catch (Exception) when (cancellation.IsCancellationRequested)
+            {
+                entry.sessionKnown = false;
+                if (this != null) entry.State = Consent ? UploadState.Paused : UploadState.Private;
+            }
+            catch (CloudError error) when (error.Status == 404 && entry.uploadId != null && !entry.sessionKnown)
+            {
+                // Services without progressive uploads accept only finished files, uploaded by hash.
+                progressiveAvailable = false;
+                entry.uploadId = null;
+                FileRecord(entry.Name).uploadId = null; Save();
+                entry.State = entry.source != null && !entry.source.IsCompleted ? UploadState.WaitingToSave : UploadState.WaitingToSync;
+            }
+            catch (Exception error)
+            {
+                entry.sessionKnown = false;
+                if (error is CloudError { Status: 415 })
+                {
+                    state.rejected.Add(entry.Hash); Save();
+                    entry.State = UploadState.Rejected; Warn(entry.Name, error); return;
+                }
+                if (error is CloudError { Status: 422 }) entry.Hash = "";
+                entry.State = UploadState.WaitingToRetry;
+                entry.retryAt = Time.realtimeSinceStartupAsDouble + Math.Min(300, 5 * Math.Pow(2, Math.Min(entry.failures++, 6)));
+                Warn(entry.Name, error);
+            }
+            finally
+            {
+                operation.Dispose();
+                if (checkOnly) { checking = null; validationTransfer = null; }
+                else { uploading = null; transfer = null; running = false; }
+                if (this != null) Publish();
+            }
+        }
+
+        string UploadBody(string name, long size)
+        {
+            var body = new StringBuilder("{\"name\":").Append(Quote(name)).Append(",\"size\":").Append(size)
+                .Append(",\"clientId\":\"").Append(state.clientId).Append("\",\"consentVersion\":1");
+            if (appId.Length > 0) body.Append(",\"app\":").Append(Quote(appId));
+            return body.Append('}').ToString();
+        }
+
+        internal static string Quote(string value)
+        {
+            var result = new StringBuilder("\"");
+            foreach (var c in value)
+                if (c == '"' || c == '\\') result.Append('\\').Append(c);
+                else if (c < ' ') result.Append("\\u").Append(((int)c).ToString("x4"));
+                else result.Append(c);
+            return result.Append('"').ToString();
+        }
+
+        static StringContent Json(string body) => new(body, Encoding.UTF8, "application/json");
+
+        internal static string Hash(Stream stream, CancellationToken cancellation)
+        {
+            stream.Position = 0;
+            using var hash = SHA256.Create();
+            var buffer = new byte[128 * 1024]; int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) != 0) { cancellation.ThrowIfCancellationRequested(); hash.TransformBlock(buffer, 0, read, buffer, 0); }
+            hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            return BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+        }
+
+        void RequireEligible(CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!Eligible) throw new OperationCanceledException(cancellation);
+        }
+
+        async Task<Status> Request(HttpMethod method, string route, HttpContent content, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            using var request = new HttpRequestMessage(method, endpoint + route) { Content = content };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) throw new CloudError((int)response.StatusCode);
+            return JsonUtility.FromJson<Status>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+        }
+
+        FileState FileRecord(string name)
+        {
+            var saved = state.files.Find(value => value.name == name);
+            if (saved == null) state.files.Add(saved = new FileState { name = name });
+            return saved;
+        }
+
+        void Save()
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(statePath));
+            state.files.RemoveAll(value => !File.Exists(System.IO.Path.Combine(directory, value.name)) &&
+                !entries.Exists(entry => entry.Name == value.name));
+            File.WriteAllText(statePath + ".tmp", JsonUtility.ToJson(state));
+            File.Copy(statePath + ".tmp", statePath, true);
+            File.Delete(statePath + ".tmp");
+        }
+
+        void Publish() => Changed?.Invoke();
+        static void Warn(string name, Exception error) => Debug.LogWarning("Recording upload warning (" + name + "): " + error.Message);
+
+        void OnDestroy()
+        {
+            ScreenRecorder.Created -= Attach;
+            transfer?.Cancel(); validationTransfer?.Cancel(); http.Dispose();
+            if (instance == this) instance = null;
+        }
+
+        // Fixed memory per in-flight part; network IO never resumes on Unity's main thread.
+        sealed class UploadContent : HttpContent
+        {
+            readonly string path;
+            readonly long offset, length;
+            readonly UploadProgress progress;
+            readonly CancellationToken cancellation;
+            internal UploadContent(string path, long offset, long length, UploadProgress progress, CancellationToken cancellation)
+            {
+                this.path = path; this.offset = offset; this.length = length; this.progress = progress; this.cancellation = cancellation;
+            }
+            protected override bool TryComputeLength(out long value) { value = length; return true; }
+            protected override async Task SerializeToStreamAsync(Stream destination, TransportContext context)
+            {
+                using var source = Open(path);
+                source.Position = offset;
+                var buffer = new byte[65536];
+                var remaining = length;
+                while (remaining > 0)
+                {
+                    var count = await source.ReadAsync(buffer, 0, (int)Math.Min(buffer.Length, remaining), cancellation).ConfigureAwait(false);
+                    if (count == 0) throw new EndOfStreamException();
+                    await destination.WriteAsync(buffer, 0, count, cancellation).ConfigureAwait(false);
+                    Interlocked.Add(ref progress.Bytes, count);
+                    remaining -= count;
+                }
+            }
+            static FileStream Open(string path)
+            {
+                try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, true); }
+                catch (FileNotFoundException) when (path.EndsWith(".partial", StringComparison.Ordinal))
+                {
+                    // Finalization can atomically rename between selecting and opening a part.
+                    return new FileStream(path.Substring(0, path.Length - 8), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, true);
+                }
+            }
+        }
+    }
+}

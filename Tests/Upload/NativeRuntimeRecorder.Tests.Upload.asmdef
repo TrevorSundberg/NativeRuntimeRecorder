@@ -1,0 +1,24 @@
+{
+    "name": "NativeRuntimeRecorder.Tests.Upload",
+    "rootNamespace": "NativeRuntimeRecorder.Tests",
+    "references": [
+        "NativeRuntimeRecorder",
+        "NativeRuntimeRecorder.Upload",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS",
+        "!NRR_DISABLE_UPLOAD"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

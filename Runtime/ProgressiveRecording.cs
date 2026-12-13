@@ -1,0 +1,28 @@
+using System.Threading;
+
+namespace NativeRuntimeRecorder
+{
+    /// <summary>
+    /// A manual recording that is written while it records. The file grows at <see cref="PartialPath"/> and is renamed to
+    /// <see cref="Path"/> when complete. Bytes below <see cref="SealedBytes"/> (a multiple of <see cref="PartSize"/>, excluding
+    /// the first part, whose headers are rewritten when finalizing) never change, so they can be uploaded before recording ends.
+    /// </summary>
+    public sealed class ProgressiveRecording
+    {
+        public const int PartSize = 8 * 1024 * 1024;
+        public string Path { get; }
+        public string PartialPath => Path + ".partial";
+        internal long SealedBytes;
+        internal volatile bool Completed;
+        internal volatile string Error;
+
+        internal ProgressiveRecording(string path) => Path = path;
+
+        /// <summary>Bytes of <see cref="PartialPath"/> that are final. Any thread.</summary>
+        public long Sealed => Interlocked.Read(ref SealedBytes);
+        /// <summary>The file was finalized and renamed to <see cref="Path"/>. Any thread.</summary>
+        public bool IsCompleted => Completed;
+        /// <summary>The encoder failed; the recording will not complete. Any thread.</summary>
+        public string FailedError => Error;
+    }
+}

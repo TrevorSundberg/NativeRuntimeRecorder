@@ -1,0 +1,138 @@
+# Native Runtime Recorder
+
+Record gameplay video and audio to VP9/Opus WebM files at runtime, in players and the Editor, on Windows, macOS, Linux, Android and iOS.
+
+- **Off the main thread.** Each frame, the main thread issues one GPU colour conversion (compute shader, BT.709 I420) and an `AsyncGPUReadback`. Encoding (libvpx VP9 realtime, Opus), muxing (libwebm) and file IO run on background threads.
+- **Any render pipeline.** Captures the final back buffer after rendering, so it works with URP, HDRP and the built-in pipeline. The Scene view recorder supports all three.
+- **Always-on replay buffer.** Optionally keep the last N seconds encoded on disk and save them at any time, without interrupting a manual recording.
+- **Progressive files.** Manual recordings are written while recording. Fixed 8 MiB parts are sealed as they fill, so they can be uploaded before the recording ends.
+- **Playback.** `RecordingPlayer` plays recordings (VP9/Opus decoded natively on a worker thread) or any format Unity supports into a texture, for in-game video libraries.
+- **Optional uploads.** A separate assembly provides resumable, consent-gated uploads to a compatible video service. It is compiled out with one define and does nothing without an API key.
+
+## Install
+
+In **Window › Package Manager › + › Add package from git URL**:
+
+```
+https://github.com/TrevorSundberg/NativeRuntimeRecorder.git
+```
+
+or add it to `Packages/manifest.json`:
+
+```json
+"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.0.0"
+```
+
+Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.
+
+## Record in game
+
+```csharp
+using NativeRuntimeRecorder;
+
+var recorder = ScreenRecorder.Instance;   // Created on first use; persists across scenes.
+recorder.ToggleRecording();               // Start/stop a recording in recorder.OutputDirectory.
+recorder.AlwaysRecording = true;          // Keep a rolling buffer of recorder.RecentSeconds...
+recorder.SaveRecent();                    // ...and save it on demand.
+recorder.Saved += path => Debug.Log(path);
+recorder.Failed += error => Debug.LogWarning(error);
+```
+
+Files go to the user's Videos folder (`<Videos>/<productName>`), or `persistentDataPath` on mobile. Settings (`Width`, `Height`, `FrameRate`, `VideoKbps`, `EncoderThreads`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`) apply when the next buffer starts. The active `AudioListener` is found automatically, or call `AttachAudioListener`. The audio tap is an `OnAudioFilterRead` component, so the listener's GameObject must not also hold an `AudioSource`.
+
+`recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags.
+
+Bind your own keys; the package does not read input in players.
+
+### Recording indicator
+
+`ScreenRecorder.Indicator` is drawn every frame **after** capture, so it never appears in the video. The default `ScreenIndicator` shows a small red dot and the elapsed time, then the saved file or an error. Restyle it, or replace it with anything that implements `IRecordingIndicator`:
+
+```csharp
+recorder.Indicator = new ScreenIndicator { Font = myFont };
+recorder.Indicator = new MyIndicator();   // void Present(RecordingStatus status)
+recorder.Indicator = null;                // No indicator; read recorder.Status from your own UI.
+```
+
+`RecordingStatus` provides `State`, `Seconds`, `Text` and `Opacity` (for a fade after saving). UI drawn by cameras or canvases is part of the frame and *is* recorded. Use the indicator hook for anything that must stay out of the video.
+
+## Record the Scene view (Editor)
+
+The **Native Runtime Recorder** shortcuts (rebindable in Edit › Shortcuts) apply when a Scene view has focus:
+
+| Shortcut | Action |
+| --- | --- |
+| F9 | Start/stop recording the Scene view |
+| F10 | Save the recent history (when always recording) |
+
+**Window › Native Runtime Recorder** has buttons for these, the play mode recorder and the output folder. `SceneViewRecorder.Indicator` can be replaced in the same way as the game indicator.
+
+## Play recordings
+
+```csharp
+var player = gameObject.AddComponent<RecordingPlayer>();
+player.Open(path);                 // File path or http(s) URL.
+rawImage.texture = player.Texture; // Letterboxed into the player's output size.
+player.Changed += () => UpdateUi(player.Playing, player.Position, player.Duration);
+player.Seek(0.5f); player.Pause(); player.Play();
+```
+
+The audio plays through an `AudioSource` added to the same GameObject.
+
+## Upload recordings (optional)
+
+The `NativeRuntimeRecorder.Upload` assembly uploads recordings to a service that implements the progressive upload protocol below. To remove it from a project entirely, add the scripting define `NRR_DISABLE_UPLOAD`.
+
+1. **Assets › Create › Native Runtime Recorder › Upload Settings**. Name the asset `NativeRuntimeRecorderUpload` and keep it in a `Resources` folder.
+2. Set the **Endpoint** and the **API Key** issued by the service. Without both, nothing is uploaded.
+3. Set the **App ID** with **Generate App ID** or **Use Unity Project ID**. It is sent with each upload and written into each recording as the `RECORDING_APP` tag, so the service can attribute videos to your game.
+
+Uploads start once the player consents. The uploader then retries with backoff, resumes after restarts, and pauses while `UploadAllowed` returns false:
+
+```csharp
+using NativeRuntimeRecorder.Upload;
+
+var uploads = RecordingUploader.Instance;            // Created automatically when configured.
+uploads.ConsentRequested += recording => ShowConsentDialog(); // Then call uploads.SetConsent(bool).
+uploads.UploadAllowed = () => !InOnlineMatch;
+uploads.Changed += () => Refresh(uploads.Recordings); // Name, Path, Size, State, Progress, Hash.
+```
+
+`RecordingUploader.Configure(endpoint, apiKey, appId)` sets the same values from code. The key ships inside your build: it identifies a build and can be revoked, and it is not user authentication.
+
+### Service protocol
+
+All requests send `Authorization: Bearer <api key>` and receive JSON.
+
+- `POST /api/videos/uploads/<32 hex>/upload` with `{name, size: 0, clientId, consentVersion: 1, app?}` starts or resumes a recording that is still growing. The response is `{complete, chunkSize: 8388608, nextPart, parallelParts, uploadedParts}`.
+- `POST /api/videos/<sha256>/upload` with `{name, size, clientId, consentVersion: 1, app?}` does the same for a finished file.
+- `PUT …/parts/<n>` uploads an 8 MiB part. Every part except the last is full, and part one is sent last because its headers change until the file is finalized.
+- `POST …/complete` with `{hash, size}` finishes the upload. The response is `{validating: true}` (HTTP 202), and the client polls `POST /api/videos/<sha256>/upload` until it returns `{complete: true, size}`. HTTP 415 means rejected.
+
+## Platforms
+
+| Platform | Plugin |
+| --- | --- |
+| Windows x64, ARM64 | `native_runtime_recorder.dll` (Editor and players; depends only on the Universal CRT) |
+| macOS | Universal `libnative_runtime_recorder.dylib` (x86_64 and arm64, macOS 11+) |
+| Linux x64 | `libnative_runtime_recorder.so` (glibc 2.34+) |
+| Android | `arm64-v8a`, `armeabi-v7a`, `x86_64` (API 21+, 16 KB pages) |
+| iOS | Static `libnative_runtime_recorder.a` (arm64, iOS 13+) |
+
+## Building the native plugins
+
+The plugins are built from source by the **Native plugins** GitHub workflow (`Native~/build.sh <target>`, run on Ubuntu and macOS). Download its artifacts into `Runtime/Plugins`. To build locally on Linux or WSL with CMake, Ninja, NASM and a MinGW, Android NDK or Apple toolchain:
+
+```sh
+bash Native~/build.sh linux-x64        # windows-x64, windows-arm64, android-arm64-v8a, android-armeabi-v7a, android-x86_64, macos, ios-arm64
+```
+
+The script downloads pinned libvpx 1.15.2, Opus 1.5.2 and libwebm sources and links them statically.
+
+## Tests
+
+Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies.
+
+## License
+
+MIT. The native plugins include libvpx, Opus and libwebm under their BSD licenses (see `Licenses/`). VP9 and Opus are royalty-free; their patent grants are in `Licenses/`.

@@ -1,0 +1,20 @@
+{
+    "name": "NativeRuntimeRecorder.Upload.Editor",
+    "rootNamespace": "NativeRuntimeRecorder.Upload.Editor",
+    "references": [
+        "NativeRuntimeRecorder.Upload"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "!NRR_DISABLE_UPLOAD"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
