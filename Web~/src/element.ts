@@ -94,6 +94,7 @@ export class DepthVideoElement extends HTMLElement {
     this.toggle.setAttribute("aria-pressed", String(value));
     if (!value) this.release();
     else if (this.depthPending) this.hold();
+    else if (this.videoElement) this.requestVideoFrames(this.videoElement);
     this.dispatchEvent(new Event("depth3dchange"));
     this.wake();
   }
@@ -199,7 +200,11 @@ export class DepthVideoElement extends HTMLElement {
   private readonly videoChanged = () => { this.uploadedTime = -1; this.colorReady = false; this.loadDepth(); this.layout(); this.wake(); };
   private readonly wakeForFrame = () => this.wake();
   // Playing before the depth video arrived: wait for it, so the 3D view never starts late or out of step.
-  private readonly played = () => { if (this.depthPending && this.enabled) this.hold(); this.wake(); };
+  private readonly played = () => {
+    if (this.depthPending && this.enabled) this.hold();
+    else if (this.videoElement) this.requestVideoFrames(this.videoElement);
+    this.wake();
+  };
   private readonly fullscreenChanged = () => this.wake();
 
   private depthUrl(): string | null {
@@ -229,6 +234,7 @@ export class DepthVideoElement extends HTMLElement {
       this.track = track;
       track.onframe = () => this.wake();
       this.depthIndex = -1;
+      if (this.videoElement) this.requestVideoFrames(this.videoElement);
       this.updateToggle();
       this.dispatchEvent(new Event("depthchange"));
       this.release();
@@ -390,17 +396,21 @@ export class DepthVideoElement extends HTMLElement {
   }
 
   // Follows the presented frames: during this callback the video shows exactly the frame at metadata.mediaTime, so the
-  // color is taken here and paired with the depth frame for that time.
+  // color is taken here and paired with the depth frame for that time. Straight on, the depth decoder still follows (only
+  // the small depth video is decoded), so turning during playback starts with the frame's depth instead of waiting for it.
   private requestVideoFrames(video: HTMLVideoElement): void {
-    if (this.videoFrameHandle || !("requestVideoFrameCallback" in video)) return;
+    if (this.videoFrameHandle || !this.track || !this.enabled || !("requestVideoFrameCallback" in video)) return;
     const next = (_now: number, metadata: VideoFrameCallbackMetadata) => {
       this.videoFrameHandle = 0;
-      if (!this.active || video !== this.videoElement || !this.renderer || this.renderer.contextLost) return;
-      this.renderer.setColor(video, video.videoWidth, video.videoHeight);
-      this.uploadedTime = metadata.mediaTime; this.colorReady = true;
-      this.track?.request(this.track.indexAt(metadata.mediaTime));
+      const track = this.track;
+      if (video !== this.videoElement || !track || !this.enabled) return;
+      track.request(track.indexAt(metadata.mediaTime));
+      if (this.active && this.renderer && !this.renderer.contextLost) {
+        this.renderer.setColor(video, video.videoWidth, video.videoHeight);
+        this.uploadedTime = metadata.mediaTime; this.colorReady = true;
+        this.wake();
+      }
       this.videoFrameHandle = video.requestVideoFrameCallback(next);
-      this.wake();
     };
     this.videoFrameHandle = video.requestVideoFrameCallback(next);
   }
@@ -422,8 +432,6 @@ export class DepthVideoElement extends HTMLElement {
       this.canvas.style.display = "none";
       // The video moves on while shown flat; the next turn starts from its current frame.
       this.colorReady = false;
-      if (this.videoFrameHandle && "cancelVideoFrameCallback" in video) video.cancelVideoFrameCallback(this.videoFrameHandle);
-      this.videoFrameHandle = 0;
       const saved = this.savedStyle;
       video.style.removeProperty("object-position");
       video.style.removeProperty("background");

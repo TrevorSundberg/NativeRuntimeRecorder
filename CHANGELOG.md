@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.4
+
+- `<depth-video>`: turning the view during playback starts at once. Straight on, the depth decoder now keeps following the presented frames (only the small depth video is decoded), where before it stopped, so the first turn paused playback while the depth caught up from the last keyframe.
+- `<depth-video>`: playing a recording and its depth video from local files (object URLs) is documented and tested.
+
 ## 2.1.3
 
 - A new recording replaces a depth video left at its name by an earlier recording that was deleted without it. Before, that depth video made saving the new recording fail ("Cannot create a file when that file already exists"), or, for a recording without depth, would have been taken for its depth. An existing recording is still never overwritten.

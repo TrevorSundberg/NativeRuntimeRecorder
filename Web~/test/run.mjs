@@ -129,6 +129,26 @@ await test("turned, the near square moves against the background and stays whole
   }
 });
 
+await test("turning during playback starts at once, without holding playback for depth", async () => {
+  await mount(fixture);
+  await page.evaluate(() => { player.tiltTarget = [0, 0]; window.holds = 0; player.video.addEventListener("pause", () => holds++); player.video.loop = true; void player.video.play(); });
+  // Straight on and playing, well past the opening frames, then turned and back, three times.
+  await page.waitForTimeout(1200);
+  for (let i = 0; i < 3; ++i) {
+    await page.evaluate(() => { player.tiltTarget = [1, 0]; });
+    await page.waitForTimeout(350);
+    const [x, run] = square(await capture(), ...band);
+    const drawn = await page.evaluate(() => getComputedStyle(player.shadowRoot.querySelector("canvas")).display);
+    console.log(`  # turn ${i}: ${drawn}, square at ${x}, ${run} columns`);
+    assert(drawn === "block", `turn ${i} did not show the 3D view`);
+    if (x > 2) assert(run >= 74, `square split right after turning (turn ${i}): ${run} columns at ${x}`);
+    await page.evaluate(() => { player.tiltTarget = [0, 0]; });
+    await page.waitForTimeout(700);
+  }
+  const holds = await page.evaluate(() => { const counted = holds; player.video.pause(); return counted; });
+  assert(holds === 0, `turning during playback held it for depth ${holds} times`);
+});
+
 await test("playing, depth follows every presented frame", async () => {
   await page.evaluate(() => { player.tiltTarget = [1, 0]; window.presented = 0; window.holds = 0; player.video.addEventListener("pause", () => holds++); const video = player.video; const count = () => { presented++; video.requestVideoFrameCallback(count); }; video.requestVideoFrameCallback(count); video.loop = true; void video.play(); });
   for (let i = 0; i < 24; ++i) {
