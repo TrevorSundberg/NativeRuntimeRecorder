@@ -24,14 +24,14 @@ input.onchange = () => {
 };
 ```
 
-Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.4/native-runtime-recorder-depth-video-2.1.4.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
+Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.5/native-runtime-recorder-depth-video-2.1.5.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
 
 ## Behaviour
 
 - **Straight on, the picture is the video itself.** Only while turned does a canvas behind the video draw the view, with the video's own picture moved out of sight, so its controls, events and styling are untouched. In the video's native fullscreen, it plays flat.
 - **A 3D button** (top left of the picture, `::part(toggle)`), on by default, appears only when the depth video loaded. `no-toggle` hides it; `3d="off"` starts flat.
 - **Exact sync.** The depth video is fetched whole (a few percent of the recording) and decoded with WebCodecs frame by frame as the video presents its frames, paired by each frame's exact media time (`requestVideoFrameCallback`). It has no clock of its own, so seeking, buffering, pausing and looping cannot put it out of step; a frame is drawn only with its own depth. When the 3D view lacks depth (the depth video still loading, or a frame's depth still decoding) playback is held, paused and then resumed, with a `waiting` attribute on the element meanwhile.
-- **Fallbacks.** No depth video, an unknown depth format, no WebCodecs VP9 or no WebGL: a plain video, and the reason in the console (info level).
+- **Fallbacks.** No depth video, an unknown depth format, no WebCodecs VP9 or no WebGL: a plain video, and the reason in the console (info level). So too when WebGL is drawn in software (SwiftShader, llvmpipe: no GPU), where the view costs tens of milliseconds a frame and playback would keep waiting for it; `software-3d` allows it anyway.
 - **Input.** The mouse over the picture turns the view, and leaving returns it straight on. Phones and tablets turn with the device relative to how it is held (iOS asks for motion access on the first tap). `tiltTarget = [x, y]` (-1 to 1, +x right, +y up) takes over; `null` hands back.
 
 ## Settings
@@ -59,3 +59,5 @@ npm install
 npm run build   # dist/depth-video.js, .min.js and types
 npm test        # Chrome through playwright-core (CHROME=path to choose a browser); test/make-fixtures.sh remakes the test videos with ffmpeg
 ```
+
+Tested in Chrome on Windows with a GPU, and in Playwright's Chromium on Linux (Ubuntu 24.04, where WebGL is drawn in software: the tests then opt in with `software-3d` and leave out frame times and smooth playback). `BROWSER=webkit npm test` runs Playwright's WebKit (`npx playwright-core install webkit`); its Linux build plays video through GStreamer, unlike Safari, and fails the frame-exact tests there: a seek landing exactly on a frame's time shows the frame before it, while `requestVideoFrameCallback` reports the time asked for.

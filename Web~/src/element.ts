@@ -37,7 +37,7 @@ type Rect = { left: number; top: number; width: number; height: number };
  */
 export class DepthVideoElement extends HTMLElement {
   static get observedAttributes(): string[] {
-    return ["depth-src", "src", "3d", "no-toggle", ...Object.keys(attributes), ...mirrored];
+    return ["depth-src", "src", "3d", "no-toggle", "software-3d", ...Object.keys(attributes), ...mirrored];
   }
 
   /** Current settings; assign a partial object to change some. */
@@ -143,6 +143,7 @@ export class DepthVideoElement extends HTMLElement {
       this.wake();
     } else if (name === "3d") this.depth3D = value !== "off" && value !== "false";
     else if (name === "no-toggle") this.updateToggle();
+    else if (name === "software-3d") { this.unload(); this.loadDepth(); }
     else if (name === "depth-src" || name === "src") { this.syncOwnVideo(); this.loadDepth(); }
     else if (mirrored.includes(name)) this.syncOwnVideo();
   }
@@ -225,6 +226,9 @@ export class DepthVideoElement extends HTMLElement {
     this.unload();
     this.loadedFrom = url ?? "";
     if (!url) return;
+    // Without a GPU to draw it, the 3D view is not offered: a plain video, as without WebGL.
+    const unsupported = DepthRenderer.unsupported(this.hasAttribute("software-3d"));
+    if (unsupported) { console.info("<depth-video>: playing without 3D:", unsupported); return; }
     const loading = this.loading = new AbortController();
     this.depthPending = true;
     if (this.enabled) this.hold();

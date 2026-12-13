@@ -3,8 +3,28 @@ import type { DepthViewSettings } from "./settings.js";
 
 type Program = { program: WebGLProgram; uniforms: Map<string, WebGLUniformLocation | null> };
 
+let probed: { reason: string | null; software: boolean } | undefined;
+
 /** Draws the 3D view with WebGL 1, for the widest support. */
 export class DepthRenderer {
+  /**
+   * Why this browser cannot show the 3D view, or null: no WebGL, or (unless allowSoftware) WebGL drawn in software, where
+   * the view costs tens of milliseconds a frame and playback would keep waiting for it. Probed once per page.
+   */
+  static unsupported(allowSoftware = false): string | null {
+    if (!probed) {
+      const gl = document.createElement("canvas").getContext("webgl");
+      if (!gl) probed = { reason: "WebGL is unavailable.", software: false };
+      else {
+        const info = gl.getExtension("WEBGL_debug_renderer_info");
+        const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+        const software = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render/i.test(name);
+        probed = { reason: software ? `WebGL is drawn in software (${name}), too slow for the 3D view.` : null, software };
+      }
+    }
+    return probed.software && allowSoftware ? null : probed.reason;
+  }
+
   readonly gl: WebGLRenderingContext;
   private readonly refineProgram: Program;
   private readonly viewProgram: Program;
@@ -118,7 +138,7 @@ export class DepthRenderer {
     gl.deleteTexture(this.color); gl.deleteTexture(this.depth); gl.deleteTexture(this.refined);
     gl.deleteFramebuffer(this.framebuffer); gl.deleteBuffer(this.quad);
     gl.deleteProgram(this.refineProgram.program); gl.deleteProgram(this.viewProgram.program);
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
   private texture(): WebGLTexture {

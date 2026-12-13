@@ -24,6 +24,8 @@ float2 InverseDistance, Orthographic;
 // Encoding: v = log(Far / distance) * LogScale, LogScale = 1 / log(Far / Near).
 float Far, LogScale;
 int IsOrthographic, FlipY, HasRemap;
+// FitScale: the share of the recording the screen's picture fills (1, 1 unless the screen was resized during the recording).
+float2 FitScale;
 
 float Encoded(float depth)
 {
@@ -37,8 +39,11 @@ uint Luma(uint2 pixel)
     // Rows are written top-down; texture UVs start at the bottom.
     float2 uv = (pixel + 0.5) / float2(DepthWidth, DepthHeight);
     if (FlipY == 0) uv.y = 1 - uv.y;
+    // A screen resized during the recording is fitted into it, as its color is: outside the fitted picture, no depth.
+    uv = (uv - 0.5) / FitScale + 0.5;
+    bool fitted = all(uv >= 0) && all(uv <= 1);
     // A distorting post effect (such as a fisheye lens) maps each picture UV to where it sampled the camera.
-    if (HasRemap != 0) uv = DepthRemap.SampleLevel(sampler_LinearClamp, uv, 0);
+    if (HasRemap != 0) uv = DepthRemap.SampleLevel(sampler_LinearClamp, saturate(uv), 0);
     uint width, height, elements;
 #ifdef NRR_DEPTH_ARRAY
     _CameraDepthTexture.GetDimensions(width, height, elements);
@@ -58,7 +63,7 @@ uint Luma(uint2 pixel)
         uint2 texel = (uint2)clamp(center + offset, 0, used - 1);
         v = max(v, Encoded(LOAD_DEPTH(texel)));
     }
-    bool inside = all(uv >= 0) && all(uv <= 1);
+    bool inside = fitted && all(uv >= 0) && all(uv <= 1);
     return inside ? (uint)round(32 + v * 203) : 16u;
 }
 

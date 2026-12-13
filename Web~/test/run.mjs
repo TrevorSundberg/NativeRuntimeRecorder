@@ -5,7 +5,7 @@ import { readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, webkit } from "playwright-core";
 import { PNG } from "pngjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -43,14 +43,23 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 
 const candidates = [process.env.CHROME, "C:/Program Files/Google/Chrome/Application/chrome.exe", "/usr/bin/google-chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
 const executablePath = candidates.find(path => path && existsSync(path));
-const browser = await chromium.launch({ executablePath, headless: true, args: ["--autoplay-policy=no-user-gesture-required", "--ignore-gpu-blocklist", "--enable-gpu"] });
+// BROWSER=webkit runs Playwright's WebKit (Safari's engine; install it with npx playwright-core install webkit) instead.
+const browser = process.env.BROWSER === "webkit" ? await webkit.launch({ headless: true })
+  : await chromium.launch({ executablePath, headless: true, args: ["--autoplay-policy=no-user-gesture-required", "--ignore-gpu-blocklist", "--enable-gpu"] });
 const page = await browser.newPage({ viewport: { width: 2000, height: 1200 }, deviceScaleFactor: 1 });
 const problems = [];
 // The missing depth video's 404 is expected.
-page.on("console", message => { if ((message.type() === "error" || message.type() === "warning") && !message.text().includes("404")) problems.push(message.text()); });
+// Not problems: missing fixtures some tests ask for, and the driver's performance notes on the profile's own readPixels.
+const ignored = text => text.includes("404") || /GL Driver Message \(OpenGL, Performance/.test(text);
+page.on("console", message => { if ((message.type() === "error" || message.type() === "warning") && !ignored(message.text())) problems.push(message.text()); });
 page.on("pageerror", error => problems.push(error.message));
 await page.goto(`${origin}/test/page.html`);
 await page.waitForFunction(() => customElements.get("depth-video"));
+// Without a GPU (WebGL drawn in software) the element plays flat unless told otherwise: these tests opt in with software-3d to
+// check the view itself, and leave out what only a GPU can do (smooth playback, frame times).
+const renderer = await page.evaluate(() => { const gl = document.createElement("canvas").getContext("webgl"), info = gl.getExtension("WEBGL_debug_renderer_info"); return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); });
+const software = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render/i.test(renderer);
+console.log(`# WebGL: ${renderer}${software ? " (software)" : ""}`);
 
 let failures = 0;
 async function test(name, body) {
@@ -61,14 +70,14 @@ function assert(condition, message) { if (!condition) throw new Error(message); 
 
 // A player at 640x360, with options; resolves once its depth loaded (or failed to).
 async function mount(html, waitForDepth = true) {
-  await page.evaluate(async ({ html, waitForDepth }) => {
-    document.body.innerHTML = html;
+  await page.evaluate(async ({ html, waitForDepth, software }) => {
+    document.body.innerHTML = software && !html.includes("data-plain") ? html.replace(/<depth-video(?=[\s>])/g, "<depth-video software-3d") : html;
     const element = document.querySelector("depth-video");
     window.player = element;
     const video = element.video ?? element.querySelector("video");
     await new Promise(done => video.readyState >= 2 ? done() : video.addEventListener("loadeddata", done, { once: true }));
     if (waitForDepth) await new Promise((done, fail) => { if (element.hasDepth) done(); element.addEventListener("depthchange", done, { once: true }); setTimeout(() => fail(new Error("no depth")), 10000); });
-  }, { html, waitForDepth });
+  }, { html, waitForDepth, software });
 }
 const frames = (count = 3) => page.evaluate(count => new Promise(done => { const step = () => --count ? requestAnimationFrame(step) : done(); requestAnimationFrame(step); }), count);
 async function seek(time) {
@@ -146,7 +155,7 @@ await test("turning during playback starts at once, without holding playback for
     await page.waitForTimeout(700);
   }
   const holds = await page.evaluate(() => { const counted = holds; player.video.pause(); return counted; });
-  assert(holds === 0, `turning during playback held it for depth ${holds} times`);
+  if (!software) assert(holds === 0, `turning during playback held it for depth ${holds} times`);
 });
 
 await test("playing, depth follows every presented frame", async () => {
@@ -161,7 +170,7 @@ await test("playing, depth follows every presented frame", async () => {
   }
   const [presented, holds] = await page.evaluate(() => { const counted = holds; player.video.pause(); return [presented, counted]; });
   assert(presented > 20, `video frames presented while its picture is hidden: ${presented}`);
-  assert(holds === 0, `smooth playback was held for depth ${holds} times`);
+  if (!software) assert(holds === 0, `smooth playback was held for depth ${holds} times`);
 });
 
 await test("the 3D button turns it off and on", async () => {
@@ -291,6 +300,12 @@ await test("seeking while playing shows the new frame, never the one before the 
   await page.evaluate(() => player.video.play());
   await page.waitForTimeout(300); // About 0.8 s: the square near x 380.
   await page.evaluate(() => new Promise(done => { player.video.addEventListener("seeked", done, { once: true }); player.video.currentTime = 2.2; }));
+  // Drawn in software, each screenshot takes long enough for the square to move on: once the seek's frame has its depth
+  // (playback no longer held for it), play a moment and pause there.
+  if (software) await page.evaluate(() => new Promise(done => {
+    const check = () => player.hasAttribute("waiting") ? requestAnimationFrame(check) : setTimeout(() => { player.video.pause(); done(); }, 150);
+    check();
+  }));
   // From 2.2 s the square starts near x 96 and moves 16 pixels a frame: any picture showing it past x 300 is from before the seek.
   for (let i = 0; i < 3; ++i) {
     const [x, run] = square(await capture(), ...band);
@@ -359,8 +374,25 @@ await test("profile: 1080p, turned and playing", async () => {
     return { holds: held, gpu: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown", frameMedian: times[90], frame95: times[171], stats: player.renderStats, view, refine: withRefine - view };
   });
   console.log(`  # ${JSON.stringify(result)}`);
-  assert(result.frameMedian < 34, `frames took ${result.frameMedian} ms`);
-  assert(result.holds === 0, `1080p playback was held for depth ${result.holds} times`);
+  if (!software) assert(result.frameMedian < 34, `frames took ${result.frameMedian} ms`);
+  if (!software) assert(result.holds === 0, `1080p playback was held for depth ${result.holds} times`);
+});
+
+await test("WebGL drawn in software: a plain video with the reason in the console, unless software-3d", async () => {
+  const infos = [];
+  const listen = message => { if (message.type() === "info") infos.push(message.text()); };
+  page.on("console", listen);
+  try {
+    await mount(`<depth-video data-plain depth-src="fixtures/clip.depth.webm"><video muted playsinline preload="auto" src="fixtures/clip.webm"></video></depth-video>`, false);
+    await page.waitForTimeout(1500);
+    const state = await page.evaluate(() => ({ has: player.hasDepth, toggle: getComputedStyle(player.shadowRoot.querySelector("button")).display }));
+    if (software) {
+      assert(!state.has && state.toggle === "none", `software rendering offered 3D: ${JSON.stringify(state)}`);
+      assert(infos.some(text => text.includes("drawn in software")), `no reason in the console: ${infos.join(" | ")}`);
+      await page.evaluate(() => player.setAttribute("software-3d", ""));
+      await page.waitForFunction(() => player.hasDepth, null, { timeout: 10000 });
+    } else assert(state.has && state.toggle === "block", `a GPU was taken for software rendering: ${JSON.stringify(state)}`);
+  } finally { page.off("console", listen); }
 });
 
 console.log(problems.length ? `# console problems:\n${problems.join("\n")}` : "# no console errors or warnings");

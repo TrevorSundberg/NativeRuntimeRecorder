@@ -14,7 +14,7 @@ namespace NativeRuntimeRecorder
         static readonly int CameraDepthTextureId = Shader.PropertyToID("_CameraDepthTexture"), OutputId = Shader.PropertyToID("Output"),
             RemapId = Shader.PropertyToID("DepthRemap"), HasRemapId = Shader.PropertyToID("HasRemap"), CameraSizeId = Shader.PropertyToID("CameraSize"),
             InverseDistanceId = Shader.PropertyToID("InverseDistance"), OrthographicId = Shader.PropertyToID("Orthographic"),
-            IsOrthographicId = Shader.PropertyToID("IsOrthographic"), FlipYId = Shader.PropertyToID("FlipY");
+            IsOrthographicId = Shader.PropertyToID("IsOrthographic"), FlipYId = Shader.PropertyToID("FlipY"), FitScaleId = Shader.PropertyToID("FitScale");
         static Texture2D noRemap;
         readonly ComputeShader conversion;
         readonly ComputeBuffer pixels;
@@ -206,6 +206,8 @@ namespace NativeRuntimeRecorder
                 commands.SetComputeIntParam(depthConversion, IsOrthographicId, camera.orthographic ? 1 : 0);
                 commands.SetComputeIntParam(depthConversion, FlipYId, flipY ? 1 : 0);
                 commands.SetComputeVectorParam(depthConversion, CameraSizeId, new Vector4(camera.pixelWidth, camera.pixelHeight));
+                var screen = DepthScreenSize?.Invoke() ?? new Vector2Int(Screen.width, Screen.height);
+                commands.SetComputeVectorParam(depthConversion, FitScaleId, DepthFit(screen.x, screen.y));
                 commands.SetComputeIntParam(depthConversion, HasRemapId, remap != null ? 1 : 0);
                 commands.SetComputeTextureParam(depthConversion, depthKernel, RemapId, remap != null ? remap : noRemap);
                 commands.SetComputeTextureParam(depthConversion, depthKernel, CameraDepthTextureId, depthTexture.Value);
@@ -213,6 +215,18 @@ namespace NativeRuntimeRecorder
                 commands.SetComputeBufferParam(depthConversion, depthKernel, OutputId, pixels);
                 commands.DispatchCompute(depthConversion, depthKernel, depthGroups, 1, 1);
             }
+        }
+
+        // Tests stand in for a resized screen here (the Editor's Game view cannot be resized from a test).
+        internal static Func<Vector2Int> DepthScreenSize;
+
+        // A screen resized during a recording is fitted into the recording's size (see Capture), and its depth the same way:
+        // the share of the recording's width and height the screen's picture fills.
+        internal Vector4 DepthFit(int screenWidth, int screenHeight)
+        {
+            if (screenWidth <= 0 || screenHeight <= 0) return Vector4.one;
+            float source = (float)screenWidth / screenHeight, target = (float)width / height;
+            return new Vector4(Mathf.Min(1, source / target), Mathf.Min(1, target / source));
         }
 
         void ReleaseSource()

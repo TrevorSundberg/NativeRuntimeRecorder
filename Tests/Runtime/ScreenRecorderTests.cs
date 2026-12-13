@@ -327,6 +327,79 @@ namespace NativeRuntimeRecorder.Tests
             File.Delete(depthPath);
         }
 
+        // A screen resized during a manual recording is fitted into the recording's size, letterboxed (see Capture), and its
+        // depth follows the same fit: here the screen becomes twice as tall, so its picture fills the middle half of the width.
+        [UnityTest, Timeout(90000)]
+        public IEnumerator DepthFollowsTheColorWhenTheScreenIsResizedDuringARecording()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            scene = new GameObject("Depth fixture", typeof(Camera), typeof(AudioListener));
+            var camera = scene.GetComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            camera.fieldOfView = 60;
+            camera.nearClipPlane = .3f; camera.farClipPlane = 1000;
+            var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            wall.transform.SetParent(scene.transform);
+            wall.transform.position = new Vector3(0, 0, 5);
+            wall.transform.localScale = new Vector3(400, 400, 1);
+            var recorder = ScreenRecorder.Instance;
+            recorder.RecordDepth = true;
+            recorder.DepthCamera = camera;
+            string saved = null, failed = null;
+            recorder.Saved += path => saved = path;
+            recorder.Failed += message => failed = message;
+            var path = TestPath("depth-resized");
+            var start = Time.realtimeSinceStartup;
+            double resizedAt = -1;
+            try
+            {
+                Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
+                while (recorder.EncodedSeconds < .6 && Time.realtimeSinceStartup - start < 20) yield return null;
+                resizedAt = recorder.EncodedSeconds;
+                RecordingCapture.DepthScreenSize = () => new Vector2Int(Screen.width, Screen.height * 2);
+                while (recorder.EncodedSeconds < resizedAt + .6 && Time.realtimeSinceStartup - start < 30) yield return null;
+                recorder.StopRecording();
+            }
+            finally { RecordingCapture.DepthScreenSize = null; }
+            while (saved == null && failed == null && Time.realtimeSinceStartup - start < 40) yield return null;
+            Assert.That(failed, Is.Null);
+            var depthPath = DepthVideo.Find(saved);
+            using (var playback = new WebMPlayback(saved, depthPath))
+            {
+                while (!playback.Ready && playback.Error == null && Time.realtimeSinceStartup - start < 60) yield return null;
+                Assert.That(playback.DepthError, Is.Null);
+                int width = playback.DepthWidth, height = playback.DepthHeight;
+                var y = new Texture2D(playback.Width, playback.Height, TextureFormat.R8, false, true);
+                var u = new Texture2D((playback.Width + 1) / 2, (playback.Height + 1) / 2, TextureFormat.R8, false, true);
+                var v = new Texture2D(u.width, u.height, TextureFormat.R8, false, true);
+                var d = new Texture2D(width, height, TextureFormat.R8, false, true);
+                try
+                {
+                    var expected = 32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000);
+                    // Rows are top-down; the middle row, a column in the outer quarter and one in the middle half.
+                    (int outer, int middle) Sample(double time)
+                    {
+                        playback.Seek(time);
+                        var waited = Time.realtimeSinceStartup;
+                        while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) { }
+                        var plane = d.GetPixelData<byte>(0);
+                        return (plane[height / 2 * width + width / 8], plane[height / 2 * width + width * 3 / 8]);
+                    }
+                    var before = Sample(.2);
+                    Assert.That(before.outer, Is.EqualTo(expected).Within(5), "Before the resize, depth across the whole width.");
+                    Assert.That(before.middle, Is.EqualTo(expected).Within(5));
+                    var after = Sample(playback.Duration - .1);
+                    Assert.That(after.outer, Is.EqualTo(DepthVideo.NoDepthLuma).Within(4), "After it, none in the letterbox beside the picture.");
+                    Assert.That(after.middle, Is.EqualTo(expected).Within(5), "And the wall's depth in the picture.");
+                }
+                finally { Object.Destroy(y); Object.Destroy(u); Object.Destroy(v); Object.Destroy(d); }
+            }
+            File.Delete(saved);
+            File.Delete(depthPath);
+        }
+
         // GPU cost of the player's 3D view at 1080p, against a plain copy (what it draws straight on): written to the test log.
         [Test]
         public void DepthViewCostAt1080p()

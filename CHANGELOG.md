@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.5
+
+- Depth follows the picture when the screen is resized during a recording. The picture is fitted into the recording size (letterboxed) and the depth now is too, where before the depth was stretched over the whole frame, out of line with the picture: in a game whose window changed size after a manual recording started, the 3D view split objects from their depth.
+- `<depth-video>` plays flat (reason in the console, info level) where WebGL is drawn in software (SwiftShader, llvmpipe, a machine without a GPU). There the view costs tens of milliseconds a frame and playback kept pausing for it. The `software-3d` attribute allows it anyway.
+- `<depth-video>` no longer warns when it is removed after the browser already lost its WebGL context.
+- The web tests run in Chromium on Linux (software WebGL) as well as Chrome on Windows. `BROWSER=webkit` runs them in Playwright's WebKit.
+
 ## 2.1.4
 
 - `<depth-video>`: turning the view during playback starts at once. Straight on, the depth decoder now keeps following the presented frames (only the small depth video is decoded), where before it stopped, so the first turn paused playback while the depth caught up from the last keyframe.
