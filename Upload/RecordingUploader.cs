@@ -263,17 +263,16 @@ namespace NativeRuntimeRecorder.Upload
                 Publish();
             }
             if (!eligible || scanning) return;
+            // Plain loops: this runs every frame and must not allocate.
             var now = Time.realtimeSinceStartupAsDouble;
             if (checking == null)
-            {
-                var pending = entries.Find(entry => entry.State == UploadState.Validating && entry.retryAt <= now);
-                if (pending != null) Upload(pending, true);
-            }
+                foreach (var entry in entries)
+                    if (entry.State == UploadState.Validating && entry.retryAt <= now) { Upload(entry, true); break; }
             if (running) return;
             if (now >= nextScan) { nextScan = now + 60; Refresh(); return; }
-            var next = entries.Find(entry => entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Validating &&
-                entry != checking && ReadyToUpload(entry) && entry.retryAt <= now);
-            if (next != null) Upload(next);
+            foreach (var entry in entries)
+                if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Validating &&
+                    entry != checking && ReadyToUpload(entry) && entry.retryAt <= now) { Upload(entry); break; }
         }
 
         async void Upload(RecordingUpload entry, bool checkOnly = false)
