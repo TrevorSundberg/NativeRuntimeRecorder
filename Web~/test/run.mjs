@@ -49,20 +49,25 @@ const browser = process.env.BROWSER === "webkit" ? await webkit.launch({ headles
 const page = await browser.newPage({ viewport: { width: 2000, height: 1200 }, deviceScaleFactor: 1 });
 const problems = [];
 // The missing depth video's 404 is expected.
-// Not problems: missing fixtures some tests ask for, and the driver's performance notes on the profile's own readPixels.
-const ignored = text => text.includes("404") || /GL Driver Message \(OpenGL, Performance/.test(text);
-page.on("console", message => { if ((message.type() === "error" || message.type() === "warning") && !ignored(message.text())) problems.push(message.text()); });
-page.on("pageerror", error => problems.push(error.message));
+// Not problems: missing fixtures some tests ask for, and the driver's performance notes on the profile's own readPixels. Drawn in
+// software, the browser now and then loses a WebGL context itself (and logs it); the element recovers, as the tests check.
+let software = false;
+const ignored = text => text.includes("404") || /GL Driver Message \(OpenGL, Performance/.test(text) || (software && text.includes("CONTEXT_LOST_WEBGL"));
+// Each problem is reported with the test that was running.
+let current = "setup";
+page.on("console", message => { if ((message.type() === "error" || message.type() === "warning") && !ignored(message.text())) problems.push(`[${current}] ${message.text()}`); });
+page.on("pageerror", error => problems.push(`[${current}] ${error.message}`));
 await page.goto(`${origin}/test/page.html`);
 await page.waitForFunction(() => customElements.get("depth-video"));
 // Without a GPU (WebGL drawn in software) the element plays flat unless told otherwise: these tests opt in with software-3d to
 // check the view itself, and leave out what only a GPU can do (smooth playback, frame times).
 const renderer = await page.evaluate(() => { const gl = document.createElement("canvas").getContext("webgl"), info = gl.getExtension("WEBGL_debug_renderer_info"); return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); });
-const software = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render/i.test(renderer);
+software = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render/i.test(renderer);
 console.log(`# WebGL: ${renderer}${software ? " (software)" : ""}`);
 
 let failures = 0;
 async function test(name, body) {
+  current = name;
   try { await body(); console.log(`ok - ${name}`); }
   catch (error) { failures++; console.log(`not ok - ${name}\n  ${error.stack ?? error}`); }
 }
@@ -79,6 +84,8 @@ async function mount(html, waitForDepth = true) {
     if (waitForDepth) await new Promise((done, fail) => { if (element.hasDepth) done(); element.addEventListener("depthchange", done, { once: true }); setTimeout(() => fail(new Error("no depth")), 10000); });
   }, { html, waitForDepth, software });
 }
+// Until the 3D view is drawn (its frame's depth decoded): at once with a GPU, a moment later drawn in software. The caller checks.
+const shown = () => page.waitForFunction(() => getComputedStyle(player.shadowRoot.querySelector("canvas")).display === "block", null, { timeout: 5000 }).catch(() => undefined);
 const frames = (count = 3) => page.evaluate(count => new Promise(done => { const step = () => --count ? requestAnimationFrame(step) : done(); requestAnimationFrame(step); }), count);
 async function seek(time) {
   await page.evaluate(time => new Promise(done => { const video = player.video; video.pause(); video.addEventListener("seeked", done, { once: true }); video.currentTime = time; }), time);
@@ -179,7 +186,7 @@ await test("the 3D button turns it off and on", async () => {
   let state = await page.evaluate(() => ({ on: player.depth3D, canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display, position: player.video.style.objectPosition }));
   assert(!state.on && state.canvas === "none" && state.position === "", JSON.stringify(state));
   await page.locator("depth-video").evaluate(element => element.shadowRoot.querySelector("button").click());
-  await frames(3);
+  await shown();
   state = await page.evaluate(() => ({ on: player.depth3D, canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display }));
   assert(state.on && state.canvas === "block", JSON.stringify(state));
 });
@@ -201,7 +208,13 @@ await test("the mouse turns the view and leaving returns it straight on", async 
 await test("turning a phone turns the view, relative to how it is held, and the mouse is ignored then", async () => {
   await mount(fixture);
   await seek(1);
-  const turn = (beta, gamma) => page.evaluate(([beta, gamma]) => { window.dispatchEvent(new DeviceOrientationEvent("deviceorientation", { alpha: 0, beta, gamma })); }, [beta, gamma]);
+  // Engines that refuse to construct a DeviceOrientationEvent (WebKit on Linux) get a plain event with the same fields.
+  const turn = (beta, gamma) => page.evaluate(([beta, gamma]) => {
+    let event;
+    try { event = new DeviceOrientationEvent("deviceorientation", { alpha: 0, beta, gamma }); }
+    catch { event = Object.defineProperties(new Event("deviceorientation"), { alpha: { value: 0 }, beta: { value: beta }, gamma: { value: gamma } }); }
+    window.dispatchEvent(event);
+  }, [beta, gamma]);
   const tilt = () => page.evaluate(() => player.currentTilt);
   await page.evaluate(() => { player.tiltTarget = null; });
   // Held at 40 degrees forward: that is straight on.
@@ -214,6 +227,7 @@ await test("turning a phone turns the view, relative to how it is held, and the 
   await frames(3);
   now = await tilt();
   assert(Math.abs(now[0] + 0.5) < 0.05 && Math.abs(now[1]) < 0.05, `rolled: ${JSON.stringify(now)}`);
+  await shown();
   const drawn = await page.evaluate(() => getComputedStyle(player.shadowRoot.querySelector("canvas")).display);
   assert(drawn === "block", `the 3D view is not shown when the phone turns: ${drawn}`);
   await turn(50, 0);
@@ -231,13 +245,14 @@ await test("turning a phone turns the view, relative to how it is held, and the 
   now = await tilt();
   assert(Math.abs(now[0]) < 0.25, `held turned for 3 s: ${JSON.stringify(now)}`);
   // Landscape (the screen rotated 90 degrees): the axes swap.
-  await page.evaluate(() => Object.defineProperty(screen.orientation, "angle", { configurable: true, get: () => 90 }));
+  // Held from window too: WebKit may otherwise collect the orientation object, and the overridden angle with it.
+  await page.evaluate(() => { window.heldOrientation = screen.orientation; Object.defineProperty(screen.orientation, "angle", { configurable: true, get: () => 90 }); });
   await page.waitForTimeout(1100);
   await turn(40, 0);
   await turn(30, 0);
   await frames(3);
   now = await tilt();
-  await page.evaluate(() => delete screen.orientation.angle);
+  await page.evaluate(() => { delete screen.orientation.angle; delete window.heldOrientation; });
   assert(now[0] > 0.4 && Math.abs(now[1]) < 0.05, `landscape, tipped back: ${JSON.stringify(now)}`);
 });
 
@@ -311,6 +326,7 @@ await test("seeking while playing shows the new frame, never the one before the 
     const [x, run] = square(await capture(), ...band);
     assert(run >= 74 && x >= 70 && x < 300, `after the seek (sample ${i}): square at ${x}, ${run} columns`);
   }
+  await shown();
   const state = await page.evaluate(() => { player.video.pause(); return { time: player.video.currentTime, canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display }; });
   assert(state.time > 2.2 && state.canvas === "block", JSON.stringify(state));
 });
