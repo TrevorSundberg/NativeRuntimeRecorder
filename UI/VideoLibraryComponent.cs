@@ -82,10 +82,9 @@ namespace NativeRuntimeRecorder
             settings = ScriptableObject.CreateInstance<PanelSettings>();
             settings.name = "Video Library";
             settings.themeStyleSheet = Resources.Load<ThemeStyleSheet>("NativeRuntimeRecorderTheme");
-            settings.scaleMode = PanelScaleMode.ScaleWithScreenSize;
-            settings.referenceResolution = new Vector2Int(1920, 1080);
-            settings.screenMatchMode = PanelScreenMatchMode.MatchWidthOrHeight;
-            settings.match = 1;
+            // Sized like the system's own UI, following the display's scaling at any resolution; the layout itself is in
+            // proportions of the screen.
+            settings.scaleMode = PanelScaleMode.ConstantPhysicalSize;
             settings.sortingOrder = sortingOrder;
             var document = host.AddComponent<UIDocument>();
             document.panelSettings = settings;
@@ -120,9 +119,11 @@ namespace NativeRuntimeRecorder
             return text + key;
         }
 
+        readonly Hotkey toggleHotkey = new();
+
         void Update()
         {
-            if (availability.Allowed() && RecorderInput.HotkeyDown(toggleKey, toggleModifiers)) Toggle();
+            if (availability.Allowed() && toggleHotkey.Down(toggleKey, toggleModifiers)) Toggle();
         }
 
         void OnDisable() => Close();

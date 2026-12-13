@@ -28,11 +28,21 @@ namespace NativeRuntimeRecorder.Tests
             readonly HttpListener listener = new();
             readonly Thread thread;
             internal readonly string Origin;
-            internal readonly ConcurrentDictionary<int, byte[]> Parts = new();
+            // Each upload's parts, by upload ID or hash; Parts is the most recently started upload's.
+            readonly ConcurrentDictionary<string, ConcurrentDictionary<int, byte[]>> uploads = new();
+            internal volatile ConcurrentDictionary<int, byte[]> Parts = new();
             internal readonly ConcurrentDictionary<int, long> PartTimes = new();
             internal readonly ConcurrentQueue<string> Errors = new();
             internal volatile string Authorization, App, CompletedHash, Rejection;
+            // False imitates a service from before progressive uploads: only finished files, uploaded by hash.
+            internal volatile bool Progressive = true;
+            // False keeps answering status checks with "validating".
+            internal volatile bool Validated = true;
+            // Part uploads wait while this is reset.
+            internal readonly ManualResetEventSlim PartGate = new(true);
             internal readonly ConcurrentQueue<string> Checked = new();
+            internal readonly ConcurrentDictionary<string, long> Stored = new();
+            internal int MissingProgressive;
             internal long CompletedSize;
             readonly Stopwatch clock = Stopwatch.StartNew();
             internal long Now => clock.ElapsedMilliseconds;
@@ -56,8 +66,12 @@ namespace NativeRuntimeRecorder.Tests
                 {
                     HttpListenerContext context;
                     try { context = listener.GetContext(); } catch { return; }
-                    try { Handle(context); }
-                    catch (Exception error) { Errors.Enqueue(error.ToString()); Reply(context, 500, "{}"); }
+                    // Concurrently, so one held part upload does not stall other requests.
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try { Handle(context); }
+                        catch (Exception error) { Errors.Enqueue(error.ToString()); Reply(context, 500, "{}"); }
+                    });
                 }
             }
 
@@ -69,35 +83,54 @@ namespace NativeRuntimeRecorder.Tests
                 request.InputStream.CopyTo(memory);
                 var body = memory.ToArray();
                 var path = request.Url.AbsolutePath;
-                Match match;
-                if ((match = Regex.Match(path, "^/api/videos/uploads/[a-f0-9]{32}/upload$")).Success)
+                // Progressive uploads use /api/videos/uploads/<id>/...; finished files use /api/videos/<hash>/... .
+                var match = Regex.Match(path, "^/api/videos/(?:uploads/([a-f0-9]{32})|([a-f0-9]{64}))/(upload|parts/([0-9]+)|complete)$");
+                var progressive = match.Groups[1].Success;
+                var parts = uploads.GetOrAdd(progressive ? match.Groups[1].Value : match.Groups[2].Value, _ => new ConcurrentDictionary<int, byte[]>());
+                if (!match.Success || progressive && !Progressive)
+                {
+                    if (progressive) Interlocked.Increment(ref MissingProgressive);
+                    Reply(context, 404, "{}");
+                }
+                else if (match.Groups[3].Value == "upload" && !progressive)
+                {
+                    // Starts a finished file's upload, or reports what became of it.
+                    var hash = match.Groups[2].Value;
+                    Checked.Enqueue(hash);
+                    if (Rejection != null) Reply(context, 415, Rejection);
+                    else if (Stored.TryGetValue(hash, out var size))
+                        Reply(context, Validated ? 200 : 202, Validated ? "{\"complete\":true,\"size\":" + size + "}" : "{\"validating\":true,\"size\":" + size + "}");
+                    else Reply(context, 200, Plan(parts));
+                }
+                else if (match.Groups[3].Value == "upload")
                 {
                     App = Regex.Match(Encoding.UTF8.GetString(body), "\"app\":\"([^\"]*)\"").Groups[1].Value;
-                    Reply(context, 200, "{\"complete\":false,\"chunkSize\":8388608,\"nextPart\":1,\"parallelParts\":3,\"uploadedParts\":[" +
-                        string.Join(",", Parts.Keys.OrderBy(key => key)) + "]}");
+                    Reply(context, 200, Plan(parts));
                 }
-                else if ((match = Regex.Match(path, "^/api/videos/uploads/[a-f0-9]{32}/parts/([0-9]+)$")).Success)
+                else if (match.Groups[4].Success)
                 {
-                    var number = int.Parse(match.Groups[1].Value);
+                    PartGate.Wait();
+                    var number = int.Parse(match.Groups[4].Value);
                     if (body.Length == 0 || body.Length > 8388608) Errors.Enqueue("Bad part length " + body.Length);
-                    if (Parts.TryGetValue(number, out var prior) && !prior.SequenceEqual(body)) Errors.Enqueue("Part " + number + " changed");
-                    Parts[number] = body; PartTimes.TryAdd(number, Now);
+                    if (parts.TryGetValue(number, out var prior) && !prior.SequenceEqual(body)) Errors.Enqueue("Part " + number + " changed");
+                    parts[number] = body; PartTimes.TryAdd(number, Now);
                     Reply(context, 200, "{\"receivedPart\":" + number + "}");
                 }
-                else if (Regex.IsMatch(path, "^/api/videos/uploads/[a-f0-9]{32}/complete$"))
+                else
                 {
                     var json = Encoding.UTF8.GetString(body);
                     CompletedHash = Regex.Match(json, "\"hash\":\"([a-f0-9]{64})\"").Groups[1].Value;
                     CompletedSize = long.Parse(Regex.Match(json, "\"size\":([0-9]+)").Groups[1].Value);
+                    Stored[CompletedHash] = CompletedSize;
                     Reply(context, 202, "{\"validating\":true,\"size\":" + CompletedSize + "}");
                 }
-                else if ((match = Regex.Match(path, "^/api/videos/([a-f0-9]{64})/upload$")).Success)
-                {
-                    Checked.Enqueue(match.Groups[1].Value);
-                    if (Rejection != null) Reply(context, 415, Rejection);
-                    else Reply(context, 200, "{\"complete\":true,\"size\":" + CompletedSize + "}");
-                }
-                else Reply(context, 404, "{}");
+            }
+
+            string Plan(ConcurrentDictionary<int, byte[]> parts)
+            {
+                Parts = parts;
+                return "{\"complete\":false,\"chunkSize\":8388608,\"nextPart\":1,\"parallelParts\":3,\"uploadedParts\":[" +
+                    string.Join(",", parts.Keys.OrderBy(key => key)) + "]}";
             }
 
             static void Reply(HttpListenerContext context, int status, string json)
@@ -109,7 +142,7 @@ namespace NativeRuntimeRecorder.Tests
                 context.Response.Close();
             }
 
-            public void Dispose() { listener.Close(); thread.Join(1000); }
+            public void Dispose() { PartGate.Set(); listener.Close(); thread.Join(1000); }
         }
 
         sealed class Noise : MonoBehaviour
@@ -197,7 +230,8 @@ namespace NativeRuntimeRecorder.Tests
             Directory.Delete(directory, true);
         }
 
-        // Files without this app's tags are never sent, and a rejection keeps the service's reason for the player to see.
+        // Files without this app's tags are never sent unless Uploadable accepts their tags, and a rejection keeps the
+        // service's reason for the player to see.
         [UnityTest, Timeout(120000)]
         public IEnumerator UntaggedFilesStayLocalAndRejectionsExplainWhy()
         {
@@ -210,11 +244,18 @@ namespace NativeRuntimeRecorder.Tests
             recorder.OutputDirectory = directory;
             var saved = new System.Collections.Generic.List<string>();
             recorder.Saved += saved.Add;
-            var paths = new[] { Path.Combine(directory, "untagged.webm"), Path.Combine(directory, "tagged.webm") };
+            var paths = new[] { Path.Combine(directory, "untagged.webm"), Path.Combine(directory, "legacy.webm"), Path.Combine(directory, "tagged.webm") };
             for (var i = 0; i < paths.Length; ++i)
             {
-                // The first recording predates the uploader, like recordings saved before uploads were set up.
-                if (i == 1) RecordingUploader.Instance.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+                // The first two recordings predate the uploader, like recordings saved before uploads were set up. The
+                // second carries a tag of the game's own that the service also accepts.
+                if (i == 1) recorder.Tags["LEGACY_MARKER"] = "yes";
+                if (i == 2)
+                {
+                    var configured = RecordingUploader.Instance;
+                    configured.Uploadable = tags => configured.HasUploadTags(tags) || tags.Any(tag => tag.Key == "LEGACY_MARKER" && tag.Value == "yes");
+                    configured.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+                }
                 Assert.That(recorder.StartRecordingTo(paths[i]), Is.True, recorder.LastError);
                 var begin = Time.realtimeSinceStartup;
                 while (Time.realtimeSinceStartup - begin < 1.2f) yield return null;
@@ -226,18 +267,105 @@ namespace NativeRuntimeRecorder.Tests
             uploader.Refresh();
             RecordingUpload Entry(string name) => uploader.Recordings.FirstOrDefault(entry => entry.Name == name);
             var start = Time.realtimeSinceStartup;
-            while ((Entry("untagged.webm")?.State != UploadState.NotUploadable || Entry("tagged.webm")?.State != UploadState.Rejected) &&
-                Time.realtimeSinceStartup - start < 60) yield return null;
+            while ((Entry("untagged.webm")?.State != UploadState.NotUploadable || Entry("legacy.webm")?.State != UploadState.Rejected ||
+                Entry("tagged.webm")?.State != UploadState.Rejected) && Time.realtimeSinceStartup - start < 60) yield return null;
             var untagged = Entry("untagged.webm");
+            var legacy = Entry("legacy.webm");
             var tagged = Entry("tagged.webm");
+            Assert.That(RecordingTags.Read(untagged.Path).Select(tag => tag.Key), Has.None.EqualTo(RecordingUploader.KeyTag));
+            var tags = RecordingTags.Read(tagged.Path);
+            Assert.That(tags, Does.Contain(new System.Collections.Generic.KeyValuePair<string, string>(RecordingUploader.KeyTag, RecordingUploader.KeyFingerprint("test-key"))));
+            Assert.That(tags, Does.Contain(new System.Collections.Generic.KeyValuePair<string, string>(RecordingUploader.AppTag, "test-app_1.0")));
             Assert.That(untagged?.State, Is.EqualTo(UploadState.NotUploadable), string.Join(", ", uploader.Recordings.Select(value => value.Name + " " + value.State)));
             Assert.That(untagged.Hash, Is.Empty, "An untagged file is not even hashed for upload.");
             Assert.That(uploader.GetStatus(untagged.Path).State, Is.EqualTo(SharingState.NotUploadable));
+            Assert.That(legacy.State, Is.EqualTo(UploadState.Rejected), "A recording the Uploadable predicate accepts is sent.");
             Assert.That(tagged.State, Is.EqualTo(UploadState.Rejected));
             Assert.That(tagged.Detail, Is.EqualTo("Recording key does not match (key_mismatch)"));
             var status = uploader.GetStatus(tagged.Path);
             Assert.That((status.State, status.Label, status.Detail), Is.EqualTo((SharingState.Rejected, "Rejected", tagged.Detail)));
-            Assert.That(service.Checked.ToArray(), Is.All.EqualTo(tagged.Hash));
+            Assert.That(service.Checked.Distinct(), Is.EquivalentTo(new[] { legacy.Hash, tagged.Hash }));
+            Assert.That(service.Errors, Is.Empty);
+            Directory.Delete(directory, true);
+        }
+
+        IEnumerator Record(ScreenRecorder recorder, string path, System.Collections.Generic.List<string> saved)
+        {
+            var count = saved.Count;
+            Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
+            var begin = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - begin < 1.2f) yield return null;
+            recorder.StopRecording();
+            while (saved.Count == count && Time.realtimeSinceStartup - begin < 30) yield return null;
+            Assert.That(saved, Has.Count.EqualTo(count + 1), recorder.LastError);
+        }
+
+        static IEnumerator WaitFor(Func<bool> condition, float seconds)
+        {
+            var start = Time.realtimeSinceStartup;
+            while (!condition() && Time.realtimeSinceStartup - start < seconds) yield return null;
+        }
+
+        static string Describe(RecordingUploader uploader) => string.Join(", ", uploader.Recordings.Select(value => value.Name + " " + value.State + " " + value.Detail));
+
+        // A service without progressive uploads still receives every finished recording, uploaded by hash.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator ServicesWithoutProgressiveUploadsReceiveFinishedRecordings()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            service = new FakeService { Progressive = false };
+            directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", "upload-" + Guid.NewGuid().ToString("N"));
+            scene = new GameObject("Upload fixture", typeof(Camera), typeof(AudioListener));
+            var recorder = ScreenRecorder.Instance;
+            recorder.OutputDirectory = directory;
+            var uploader = RecordingUploader.Instance;
+            uploader.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+            var saved = new System.Collections.Generic.List<string>();
+            recorder.Saved += saved.Add;
+            yield return Record(recorder, Path.Combine(directory, "finished.webm"), saved);
+            var entry = uploader.Recordings.First(value => value.Path == saved[0]);
+            yield return WaitFor(() => entry.State is UploadState.Synced or UploadState.Rejected or UploadState.WaitingToRetry, 60);
+            Assert.That(entry.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
+            Assert.That(service.MissingProgressive, Is.EqualTo(1), "Only the first upload tries the progressive route.");
+            var file = File.ReadAllBytes(saved[0]);
+            Assert.That(service.Parts.OrderBy(part => part.Key).SelectMany(part => part.Value).SequenceEqual(file), Is.True);
+            Assert.That(service.CompletedHash, Is.EqualTo(entry.Hash));
+            Assert.That(service.Errors, Is.Empty);
+            Directory.Delete(directory, true);
+        }
+
+        // Checking on a recording the service is still validating does not wait for another recording's upload.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator ValidationFinishesWhileAnotherRecordingUploads()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            service = new FakeService { Validated = false };
+            directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", "upload-" + Guid.NewGuid().ToString("N"));
+            scene = new GameObject("Upload fixture", typeof(Camera), typeof(AudioListener));
+            var recorder = ScreenRecorder.Instance;
+            recorder.OutputDirectory = directory;
+            var uploader = RecordingUploader.Instance;
+            uploader.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+            var saved = new System.Collections.Generic.List<string>();
+            recorder.Saved += saved.Add;
+            yield return Record(recorder, Path.Combine(directory, "first.webm"), saved);
+            var first = uploader.Recordings.First(value => value.Path == saved[0]);
+            yield return WaitFor(() => first.State == UploadState.Validating, 30);
+            Assert.That(first.State, Is.EqualTo(UploadState.Validating), Describe(uploader));
+
+            service.PartGate.Reset();
+            yield return Record(recorder, Path.Combine(directory, "second.webm"), saved);
+            var second = uploader.Recordings.First(value => value.Path == saved[1]);
+            yield return WaitFor(() => second.State == UploadState.Uploading, 30);
+            Assert.That(second.State, Is.EqualTo(UploadState.Uploading), Describe(uploader));
+            service.Validated = true;
+            yield return WaitFor(() => first.State == UploadState.Synced, 15);
+            Assert.That(first.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
+            Assert.That(second.State, Is.EqualTo(UploadState.Uploading), "The second upload is still held.");
+
+            service.PartGate.Set();
+            yield return WaitFor(() => second.State is UploadState.Synced or UploadState.Rejected or UploadState.WaitingToRetry, 30);
+            Assert.That(second.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
             Assert.That(service.Errors, Is.Empty);
             Directory.Delete(directory, true);
         }

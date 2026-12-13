@@ -30,7 +30,7 @@ namespace NativeRuntimeRecorder
         string selectedPath;
         bool resumeAfterSeek;
         double nextRefresh;
-        int shownSeconds = -1, shownDuration = -1;
+        int shownSeconds = -1, shownDuration = -1, shownWidth, shownHeight;
         string shownError, errorMessage;
 
         /// <summary>Raised by the close button and Escape.</summary>
@@ -218,6 +218,12 @@ namespace NativeRuntimeRecorder
         void Sync()
         {
             video.image = player.Texture;
+            // The texture is resized to each video in place, which the image cannot notice by itself.
+            if (player.Texture.width != shownWidth || player.Texture.height != shownHeight)
+            {
+                shownWidth = player.Texture.width; shownHeight = player.Texture.height;
+                video.MarkDirtyRepaint();
+            }
             var seconds = (int)player.CurrentTime;
             var duration = (int)player.Duration;
             if (seconds != shownSeconds || duration != shownDuration)

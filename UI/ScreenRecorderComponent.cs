@@ -55,11 +55,13 @@ namespace NativeRuntimeRecorder
             if (recorder.Indicator == indicator) recorder.Indicator = null;
         }
 
+        readonly Hotkey toggleHotkey = new(), saveRecentHotkey = new();
+
         void Update()
         {
             if (!availability.Allowed()) return;
-            if (RecorderInput.HotkeyDown(toggleKey, toggleModifiers)) ScreenRecorder.Instance.ToggleRecording();
-            if (RecorderInput.HotkeyDown(saveRecentKey, saveRecentModifiers)) ScreenRecorder.Instance.SaveRecent();
+            if (toggleHotkey.Down(toggleKey, toggleModifiers)) ScreenRecorder.Instance.ToggleRecording();
+            if (saveRecentHotkey.Down(saveRecentKey, saveRecentModifiers)) ScreenRecorder.Instance.SaveRecent();
         }
     }
 }

@@ -21,7 +21,7 @@ https://github.com/TrevorSundberg/NativeRuntimeRecorder.git
 or add it to `Packages/manifest.json`:
 
 ```json
-"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.2.0"
+"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v2.0.0"
 ```
 
 Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.
@@ -35,7 +35,7 @@ Every feature is a plain C# API, plus a component that exposes the same settings
 | **Screen Recorder** (`ScreenRecorderComponent`) | `ScreenRecorder` | Availability, `RecorderOptions`, hotkeys and modifiers, indicator font |
 | **Video Library** (`VideoLibraryComponent`) | `VideoLibraryView` over `RecordingLibrary` and `RecordingPlayer` | Availability, hotkey (Ctrl+F9), font, sorting order, cursor unlock |
 | **Recording Uploader** (`RecordingUploaderComponent`) | `RecordingUploader` | Endpoint, API key, app ID, consent and its message |
-| **Recording Player** (`RecordingPlayer`) | the native decoder | Output size, autoplay, loop, volume |
+| **Recording Player** (`RecordingPlayer`) | the native decoder | Autoplay, loop, volume |
 
 Put a **Screen Recorder** and a **Video Library** on a GameObject in your first scene (or a persistent prefab) and you have F9 to record, F10 to save recent history and Ctrl+F9 to watch recordings, with no code. Components apply their settings in `OnEnable`. From code, `ScreenRecorder.Instance.Apply(options)` does the same.
 
@@ -56,7 +56,7 @@ recorder.Failed += error => Debug.LogWarning(error);
 
 Files go to the user's Videos folder (`<Videos>/<productName>`), or `persistentDataPath` on mobile. The active `AudioListener` is found automatically, or call `AttachAudioListener`. The audio tap is an `OnAudioFilterRead` component, so the listener's GameObject must not also hold an `AudioSource`.
 
-`recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags. Tags are fixed when a buffer starts; after changing them while always recording, call `recorder.ApplyTags()` to restart the rolling buffer with them (a manual recording in progress keeps its tags).
+`recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags. Tags are fixed when a buffer starts; after changing them while always recording, call `recorder.ApplyTags()` to restart the rolling buffer with them (a manual recording in progress keeps its tags). `RecordingTags.Read(path)` reads a recording's tags back from its header.
 
 ### Settings
 
@@ -65,17 +65,17 @@ Each `RecorderOptions` field is also a `ScreenRecorder` property. Encoder settin
 | Group | Settings | Defaults |
 | --- | --- | --- |
 | Capture | `FrameRate`, `MinimumFrameRate`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`, `CursorSize` | 30 fps. A stall longer than one frame at 20 fps is cut from the video and audio. 120 s of history. |
-| Video | `VideoRateControl` (constant bitrate, variable bitrate, constrained quality), `VideoKbps` (at 1920×1080), `VideoQuality` (0–63, constrained quality only), `VideoMinQuantizer`, `VideoMaxQuantizer`, `EncoderSpeed` (5–9), `EncoderThreads`, `KeyframeIntervalSeconds` | Constant 13.2 Mbps at 1080p, speed 9 (fastest), a quarter of the CPU cores, a keyframe every 2 s |
+| Video | `VideoRateControl` (constant bitrate, variable bitrate, constrained quality), `VideoBitsPerPixel`, `VideoQuality` (0–63, constrained quality only), `VideoMinQuantizer`, `VideoMaxQuantizer`, `EncoderSpeed` (5–9), `EncoderThreads`, `KeyframeIntervalSeconds` | Constant bitrate at 0.21 bits per pixel, speed 9 (fastest), a quarter of the CPU cores, a keyframe every 2 s |
 | Audio | `AudioKbps`, `AudioComplexity` (0–10) | 128 kbps, complexity 3 |
 | Frame pacing | `TargetFrameRate`, `DisableVSync`, `RunInBackground` | **Off.** The project's own settings are untouched. |
 
-There is no size setting. Recordings are always at the actual resolution, with no scaling and no bars, in players, in Play Mode and in the Scene view: the screen's (`Screen.width` × `Screen.height`, readable as `ScreenRecorder.Width`/`Height`) or the Scene view's own pixel size. Any size from 16 to 16384 works, odd sizes included. The bitrate scales with the pixel count, so `VideoKbps` is the 1080p rate. When the window is resized, the rolling buffer restarts at the new size once it has settled for half a second. A manual recording in progress keeps the size it started with and fits the resized screen into it until it ends.
+There is no size setting. Recordings are always at the actual resolution, with no scaling and no bars, in players, in Play Mode and in the Scene view: the screen's (`Screen.width` × `Screen.height`, readable as `ScreenRecorder.Width`/`Height`) or the Scene view's own pixel size. Any size from 16 to 16384 works, odd sizes included. The bitrate is `VideoBitsPerPixel` × width × height × `FrameRate`, so quality is the same at every resolution: 0.21 is about 13 Mbit/s for a two-megapixel screen at 30 fps, and 52 Mbit/s for an eight-megapixel one. `ScreenRecorder.VideoKbps` reports the current recording's bitrate. When the window is resized, the rolling buffer restarts at the new size once it has settled for half a second. A manual recording in progress keeps the size it started with and fits the resized screen into it until it ends.
 
 Frame pacing is opt-in, because games usually set `Application.targetFrameRate` and vSync themselves. When it is on, each value is set while the recorder is buffering. Afterwards it is restored, but only if the game has not changed it since.
 
 ### Input
 
-Each hotkey has a key and exact modifier keys (`HotkeyModifiers`: Control, Shift, Alt, Command). Hotkeys and the recorded cursor position use Rewired when `NRR_REWIRED` (or `REWIRED`) is defined, then the Input System package when it is enabled, and then the legacy Input Manager. Rewired ships as DLLs, so the package cannot detect it automatically. When the Editor finds Rewired without the define, it logs a reminder. To use your own input, set the component's keys to None and call `ToggleRecording`/`SaveRecent`, or set `ScreenRecorder.CursorPosition`.
+Each hotkey has a key and exact modifier keys (`HotkeyModifiers`: Control, Shift, Alt, Command). Hotkeys use Rewired when `NRR_REWIRED` (or `REWIRED`) is defined and Rewired's keyboard is enabled, then the Input System package when it is enabled, and then the legacy Input Manager. Each press is reported exactly once in every update mode: with the Input System processing events in Update, in FixedUpdate or manually, and with Rewired updating in Update, FixedUpdate or OnGUI (in any combination), or manually (call `ReInput.Update()` before Update reads input, as Rewired requires). The recorded cursor position comes from the Input System or the Input Manager. Rewired ships as DLLs, so the package cannot detect it automatically. When the recorder's hotkeys are used in Play Mode in a project with Rewired but without the define, the Editor logs a reminder. Games that call the API from their own input never see it. To use your own input, set the component's keys to None and call `ToggleRecording`/`SaveRecent`, or set `ScreenRecorder.CursorPosition`.
 
 ### Recording indicator
 
@@ -105,7 +105,7 @@ The **Native Runtime Recorder** shortcuts (rebindable in Edit › Shortcuts) app
 ```csharp
 var player = gameObject.AddComponent<RecordingPlayer>();
 player.Open(path);                 // File path or http(s) URL.
-rawImage.texture = player.Texture; // Letterboxed into the player's output size.
+rawImage.texture = player.Texture; // At the video's own resolution; fit it with the image's aspect ratio.
 player.Changed += () => UpdateUi(player.Playing, player.Position, player.Duration);
 player.Seek(0.5f); player.Pause(); player.Play();
 ```
@@ -141,7 +141,7 @@ The `NativeRuntimeRecorder.Upload` assembly uploads recordings to a service that
 2. Set the **Endpoint** and the **API Key** issued by the service. Without both, nothing is uploaded.
 3. Set the **App ID** with **Generate App ID** or **Use Unity Project ID**. It is sent with each upload and written into each recording as the `RECORDING_APP` tag, so the service can attribute videos to your game.
 
-Each recording also carries a `RECORDING_KEY` tag: a fingerprint of the API key (lowercase hex SHA-256 of `recording-key-v1\n` + key; `RecordingUploader.KeyFingerprint`), never the key itself, because uploaded originals can be public. The service checks both tags. Files without them (for example, ones saved before uploads were set up) are marked **Not uploadable** and never sent.
+Each recording also carries a `RECORDING_KEY` tag: a fingerprint of the API key (lowercase hex SHA-256 of `recording-key-v1\n` + key; `RecordingUploader.KeyFingerprint`), never the key itself, because uploaded originals can be public. The service checks both tags. Files without them (for example, ones saved before uploads were set up) are marked **Not uploadable** and never sent. If your service also accepts tags of your own, such as those of recordings your game made before it used this uploader, set `uploads.Uploadable = tags => uploads.HasUploadTags(tags) || IsMine(tags)`.
 
 Uploads start once the player consents. The uploader then retries with backoff, resumes after restarts, and pauses while `UploadAllowed` returns false:
 

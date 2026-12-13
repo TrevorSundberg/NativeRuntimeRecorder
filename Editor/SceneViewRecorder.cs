@@ -130,7 +130,7 @@ namespace NativeRuntimeRecorder.Editor
             var o = Options;
             var threads = o.EncoderThreads > 0 ? o.EncoderThreads : RecorderOptions.DefaultThreads;
             Width = view.camera.pixelWidth; Height = view.camera.pixelHeight;
-            var kbps = RecordingSession.ScaledKbps(o.VideoKbps, Width, Height);
+            var kbps = RecordingSession.Kbps(o.VideoBitsPerPixel, Width, Height, o.FrameRate);
             RecordingCapture.ValidateSettings(Width, Height, o.FrameRate, kbps, threads, o.MinimumFrameRate);
             var encoding = o.Encoding;
             encoding.Validate();

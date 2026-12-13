@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0
+
+- **Breaking:** nothing assumes a 1920×1080 screen any more. `VideoBitsPerPixel` (default 0.21) replaces `VideoKbps` in `RecorderOptions` and `ScreenRecorder`: the bitrate is bits per pixel × width × height × frame rate, so quality is the same at any resolution and frame rate. `ScreenRecorder.VideoKbps` is now read-only and reports the current recording's bitrate. Serialized `VideoKbps` values are not carried over.
+- **Breaking:** `RecordingPlayer.Texture` is at the video's own resolution (resized in place when a video of another size opens) instead of being letterboxed into a fixed 1280×720 output; the output size setting is removed. Fit the texture with your image's aspect ratio.
+- The reminder to define `NRR_REWIRED` appears only when the recorder's own hotkeys are used in Play Mode, not in every project that has Rewired.
+- The in-game video library sizes itself like the system's own UI, following the display's scaling, instead of scaling from a 1920×1080 reference resolution.
+- `RecordingTags.Read(path)` reads a recording's WebM tags from its header.
+- `RecordingUploader.Uploadable` decides from a recording's tags whether it can be uploaded, so a game can accept tags of its own (for example, those of recordings it made before it used this uploader). `HasUploadTags` is the default check.
+- Hotkeys report each press exactly once in every input update mode. Before, with the Input System processing events in FixedUpdate, one press could toggle recording several times when frames outran fixed steps, and with Rewired updating only in FixedUpdate or OnGUI, or manually, hotkeys could be missed. Presses are now read where each source updates. A disabled Rewired keyboard falls back to the Input System or Input Manager, and the cursor position no longer comes from Rewired.
+- No compiler warning on Unity 6000.4 and newer, where `FindObjectsByType` with a sort mode is obsolete.
+
 ## 1.2.0
 
 - **Video library UI.** `VideoLibraryComponent` opens an in-game library with Ctrl+F9: recordings, playback with a seek bar, upload status and progress, and the upload consent question. **Window › Native Runtime Recorder › Video Library** (also Ctrl+F9) shows it in the Editor, including saved upload status outside Play Mode. The UI is separate from the APIs it uses (`RecordingLibrary`, `RecordingPlayer`, `RecordingLibrary.Sharing`), lives in the `NativeRuntimeRecorder.UI` assemblies, and is removed by `NRR_DISABLE_UI`.

@@ -14,8 +14,6 @@ namespace NativeRuntimeRecorder
     [AddComponentMenu("Native Runtime Recorder/Recording Player")]
     public sealed class RecordingPlayer : MonoBehaviour
     {
-        [SerializeField, Tooltip("Size of the output texture; videos are letterboxed to fit.")]
-        Vector2Int outputSize = new(1280, 720);
         [SerializeField] bool autoplay = true, loop = true, muted;
         [SerializeField, Range(0, 1)] float volume = 1;
 
@@ -25,9 +23,8 @@ namespace NativeRuntimeRecorder
         AudioSource audioSource;
         AudioClip streamedAudio;
         WebMPlayback webm;
-        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V"), FitProperty = Shader.PropertyToID("_Fit");
+        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V");
         Texture2D y, u, v;
-        Vector4 fit;
         Material conversion;
         RenderTexture texture;
         UnityWebRequest download;
@@ -37,7 +34,10 @@ namespace NativeRuntimeRecorder
         int sourceRevision;
         float publishedPosition = -1;
 
-        /// <summary>The video image, letterboxed into <c>outputSize</c>. Black when nothing is open.</summary>
+        /// <summary>
+        /// The video image at the video's own resolution: the same texture throughout, resized when a video of another size
+        /// opens. Black when nothing is open.
+        /// </summary>
         public Texture Texture => texture;
         public bool Autoplay { get => autoplay; set => autoplay = value; }
         public bool Loop { get => loop; set { loop = value; player.isLooping = value; } }
@@ -72,7 +72,8 @@ namespace NativeRuntimeRecorder
         internal void Initialize()
         {
             if (texture != null) return;
-            texture = new RenderTexture(outputSize.x, outputSize.y, 0) { name = "Recording player" };
+            // Resized to each video; black and tiny until one opens.
+            texture = new RenderTexture(1, 1, 0) { name = "Recording player" };
             texture.Create(); ClearTexture();
             conversion = new Material(Resources.Load<Shader>("NativeRuntimeRecorderVideo"));
             audioSource = gameObject.AddComponent<AudioSource>();
@@ -139,6 +140,12 @@ namespace NativeRuntimeRecorder
         {
             if (!opened || webm != null) return;
             Duration = player.length;
+            if (player.width != texture.width || player.height != texture.height)
+            {
+                player.targetTexture = null;
+                Resize((int)player.width, (int)player.height);
+                player.targetTexture = texture;
+            }
             player.Play(); // Decode the first image even when autoplay is disabled.
         }
         void FrameUnity(VideoPlayer sender, long frame)
@@ -221,7 +228,7 @@ namespace NativeRuntimeRecorder
                 {
                     var previous = RenderTexture.active;
                     // Set on every frame: a shader reload (an asset refresh in the Editor) resets the material.
-                    conversion.SetTexture(UProperty, u); conversion.SetTexture(VProperty, v); conversion.SetVector(FitProperty, fit);
+                    conversion.SetTexture(UProperty, u); conversion.SetTexture(VProperty, v);
                     Graphics.Blit(y, texture, conversion);
                     RenderTexture.active = previous;
                 }
@@ -256,8 +263,15 @@ namespace NativeRuntimeRecorder
             if (y != null && y.width == webm.Width && y.height == webm.Height) return;
             Discard(y); Discard(u); Discard(v);
             y = Plane(webm.Width, webm.Height); u = Plane((webm.Width + 1) / 2, (webm.Height + 1) / 2); v = Plane(u.width, u.height);
-            var aspect = (float)webm.Width / webm.Height / ((float)texture.width / texture.height);
-            fit = aspect > 1 ? new Vector4(1, 1 / aspect, 0, 0) : new Vector4(aspect, 1, 0, 0);
+            Resize(webm.Width, webm.Height);
+        }
+
+        void Resize(int width, int height)
+        {
+            if (width < 1 || height < 1 || width == texture.width && height == texture.height) return;
+            texture.Release();
+            texture.width = width; texture.height = height;
+            texture.Create(); ClearTexture();
         }
         static Texture2D Plane(int width, int height) => new(width, height, TextureFormat.R8, false, true) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
         void ReadAudio(float[] data) { var decoder = webm; if (decoder != null) decoder.ReadAudio(data); else Array.Clear(data, 0, data.Length); }

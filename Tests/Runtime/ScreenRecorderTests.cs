@@ -250,7 +250,7 @@ namespace NativeRuntimeRecorder.Tests
             while (saved == null && failed == null && Time.realtimeSinceStartup - start < 30) yield return null;
             Assert.That(failed, Is.Null);
             Assert.That(new FileInfo(saved).Length, Is.GreaterThan(1000));
-            Assert.That(Encoding.ASCII.GetString(File.ReadAllBytes(saved)), Does.Contain("late-app"));
+            Assert.That(RecordingTags.Read(saved), Does.Contain(new KeyValuePair<string, string>("RECORDING_APP", "late-app")));
             Assert.That(recorder.IsBuffering, Is.True, "Saving recent history keeps the buffer running.");
             recorder.AlwaysRecording = false;
             while (recorder.IsBusy && Time.realtimeSinceStartup - start < 30) yield return null;

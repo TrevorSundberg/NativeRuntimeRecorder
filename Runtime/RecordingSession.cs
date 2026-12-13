@@ -15,11 +15,17 @@ namespace NativeRuntimeRecorder
     // Only the worker calls the codec and filesystem. Buffers remain owned until readback AND encoding finish.
     internal sealed class RecordingSession : IDisposable
     {
-        internal const int DefaultVideoKbps = 13200;
+        // Bits for each pixel of each frame, so the bitrate follows the recorded size and frame rate and quality is the
+        // same at any resolution. 0.21 is about 13 Mbit/s for a two-megapixel screen at 30 fps.
+        internal const float DefaultVideoBitsPerPixel = .21f;
 
-        // Bitrates are specified for 1920x1080 and scale with the recorded pixel count.
-        internal static int ScaledKbps(int kbpsAt1080p, int width, int height) =>
-            Math.Max(100, (int)Math.Round(kbpsAt1080p * ((double)width * height / (1920 * 1080))));
+        internal static int Kbps(float bitsPerPixel, int width, int height, int frameRate)
+        {
+            // 12 bits per pixel is the uncompressed I420 image.
+            if (!(bitsPerPixel > 0 && bitsPerPixel <= 12))
+                throw new ArgumentOutOfRangeException(nameof(bitsPerPixel), "Use more than 0 and at most 12 video bits per pixel.");
+            return Math.Max(1, (int)Math.Round(bitsPerPixel * ((double)width * height * frameRate) / 1000));
+        }
         internal const int DefaultRecentSeconds = 120;
         internal const int DefaultMinimumFrameRate = 20;
 #if UNITY_EDITOR || UNITY_STANDALONE_WIN || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_ANDROID || UNITY_IOS
@@ -122,7 +128,9 @@ namespace NativeRuntimeRecorder
         static readonly Stack<(float[] samples, long[] indices)> AudioRings = new();
         readonly float[] audio;
         readonly long[] audioIndices;
-        internal readonly float[] opus = new float[1920];
+        // Opus packets hold 20 ms: 960 stereo samples at 48 kHz.
+        const int OpusFrameSamples = 960;
+        internal readonly float[] opus = new float[OpusFrameSamples * 2];
         readonly Thread worker;
         readonly string tempDirectory;
         readonly int width, height, fps, bitrate, threads;
@@ -392,7 +400,7 @@ namespace NativeRuntimeRecorder
                 }
                 lastLeft = l; lastRight = r;
                 opus[opusSamples * 2] = l; opus[opusSamples * 2 + 1] = r;
-                if (++opusSamples == 960)
+                if (++opusSamples == OpusFrameSamples)
                 {
                     Check(nrr_audio(encoder, opus), encoder);
                     ++audioPackets;

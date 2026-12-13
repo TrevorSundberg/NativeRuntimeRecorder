@@ -5,11 +5,11 @@ namespace NativeRuntimeRecorder
 {
     public enum VideoRateControl
     {
-        /// <summary>Steady bitrate; best for uploads and streaming. Uses <see cref="RecorderOptions.VideoKbps"/>.</summary>
+        /// <summary>Steady bitrate; best for uploads and streaming. Uses <see cref="RecorderOptions.VideoBitsPerPixel"/>.</summary>
         ConstantBitrate,
-        /// <summary>Spends bits where the picture needs them, averaging <see cref="RecorderOptions.VideoKbps"/>.</summary>
+        /// <summary>Spends bits where the picture needs them, averaging <see cref="RecorderOptions.VideoBitsPerPixel"/>.</summary>
         VariableBitrate,
-        /// <summary>Targets <see cref="RecorderOptions.VideoQuality"/>, never exceeding <see cref="RecorderOptions.VideoKbps"/>.</summary>
+        /// <summary>Targets <see cref="RecorderOptions.VideoQuality"/>, never exceeding <see cref="RecorderOptions.VideoBitsPerPixel"/>.</summary>
         ConstrainedQuality,
     }
 
@@ -37,9 +37,9 @@ namespace NativeRuntimeRecorder
 
         [Header("Compression")]
         public VideoRateControl VideoRateControl = VideoRateControl.ConstantBitrate;
-        [Min(1), Tooltip("Target (or, for constrained quality, maximum) video bitrate at 1920x1080. Recordings are always at the " +
-            "captured resolution, and the bitrate scales with their pixel count.")]
-        public int VideoKbps = RecordingSession.DefaultVideoKbps;
+        [Range(.01f, 2), Tooltip("Video bits for each pixel of each frame (for constrained quality, the most). The bitrate is this " +
+            "times the recorded width, height and frame rate, so quality is the same at any resolution.")]
+        public float VideoBitsPerPixel = RecordingSession.DefaultVideoBitsPerPixel;
         [Range(0, 63), Tooltip("Constrained quality level; lower is better quality and larger files.")]
         public int VideoQuality = EncoderSettings.DefaultQuality;
         [Range(0, 63)] public int VideoMinQuantizer = EncoderSettings.DefaultMinQuantizer;

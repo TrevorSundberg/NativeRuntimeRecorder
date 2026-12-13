@@ -92,8 +92,13 @@ namespace NativeRuntimeRecorder
         public int FrameRate { get; set; } = 30;
         /// <summary>Game stalls longer than one frame at this rate are cut from the video (and its audio), keeping recordings watchable.</summary>
         public int MinimumFrameRate { get; set; } = RecordingSession.DefaultMinimumFrameRate;
-        /// <summary>Video bitrate at 1920x1080; scaled by the recorded pixel count.</summary>
-        public int VideoKbps { get; set; } = RecordingSession.DefaultVideoKbps;
+        /// <summary>
+        /// Video bits for each pixel of each frame (for constrained quality, the most). The bitrate is this times the
+        /// recorded width, height and <see cref="FrameRate"/>, so quality is the same at any resolution.
+        /// </summary>
+        public float VideoBitsPerPixel { get; set; } = RecordingSession.DefaultVideoBitsPerPixel;
+        /// <summary>The current recording's video bitrate, from <see cref="VideoBitsPerPixel"/>; 0 when idle.</summary>
+        public int VideoKbps { get; private set; }
         /// <summary>libvpx threads; defaults to a quarter of the logical CPUs, 1-8.</summary>
         public int EncoderThreads { get; set; }
         public int RecentSeconds { get; set; } = RecordingSession.DefaultRecentSeconds;
@@ -166,7 +171,7 @@ namespace NativeRuntimeRecorder
         {
             AlwaysRecording = settings.AlwaysRecording;
             FrameRate = settings.FrameRate; MinimumFrameRate = settings.MinimumFrameRate;
-            VideoKbps = settings.VideoKbps; RecentSeconds = settings.RecentSeconds;
+            VideoBitsPerPixel = settings.VideoBitsPerPixel; RecentSeconds = settings.RecentSeconds;
             EncoderThreads = settings.EncoderThreads > 0 ? settings.EncoderThreads : RecorderOptions.DefaultThreads;
             OutputDirectory = string.IsNullOrWhiteSpace(settings.OutputDirectory) ? DefaultOutputDirectory() : settings.OutputDirectory;
             FilePrefix = string.IsNullOrWhiteSpace(settings.FilePrefix) ? Application.productName : settings.FilePrefix;
@@ -245,9 +250,9 @@ namespace NativeRuntimeRecorder
             }
             lastScreen = (Screen.width, Screen.height);
             if (!RecordingCapture.IsRecordableSize(Screen.width, Screen.height, out error)) { LastError = error; return false; }
-            Width = Screen.width; Height = Screen.height;
-            var kbps = RecordingSession.ScaledKbps(VideoKbps, Width, Height);
-            RecordingCapture.ValidateSettings(Width, Height, FrameRate, kbps, EncoderThreads, MinimumFrameRate);
+            var kbps = RecordingSession.Kbps(VideoBitsPerPixel, Screen.width, Screen.height, FrameRate);
+            RecordingCapture.ValidateSettings(Screen.width, Screen.height, FrameRate, kbps, EncoderThreads, MinimumFrameRate);
+            Width = Screen.width; Height = Screen.height; VideoKbps = kbps;
             var encoding = Encoding;
             encoding.Validate();
             capture = new RecordingCapture(Width, Height, FrameRate);
@@ -317,7 +322,11 @@ namespace NativeRuntimeRecorder
             if ((listener == null || !listener.isActiveAndEnabled) && Time.unscaledTime >= nextListenerSearch)
             {
                 nextListenerSearch = Time.unscaledTime + 1;
+#if UNITY_6000_4_OR_NEWER
+                foreach (var candidate in FindObjectsByType<AudioListener>(FindObjectsInactive.Exclude))
+#else
                 foreach (var candidate in FindObjectsByType<AudioListener>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+#endif
                     if (candidate.isActiveAndEnabled) { AttachAudioListener(candidate); break; }
             }
             // Restart the rolling buffer at a resized screen's resolution once the size settles; the old buffer
@@ -437,7 +446,7 @@ namespace NativeRuntimeRecorder
         void ReleaseSession()
         {
             RestorePacing();
-            Width = Height = 0;
+            Width = Height = VideoKbps = 0;
             if (audioTap != null) audioTap.Session = null;
             session.Dispose();
             session = null;

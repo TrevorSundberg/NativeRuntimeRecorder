@@ -66,6 +66,10 @@ namespace NativeRuntimeRecorder.Upload
         public event Action<RecordingUpload> ConsentRequested;
         /// <summary>Optional condition that pauses uploads while false (for example during online matches).</summary>
         public Func<bool> UploadAllowed { get; set; }
+        /// <summary>Decides from a recording's tags whether the service would accept it. Recordings it refuses are marked
+        /// Not uploadable and never sent. When unset, <see cref="HasUploadTags"/> decides. Set it to also accept tags of
+        /// your own, such as those of recordings your game made before it used this uploader. Called on a worker thread.</summary>
+        public Func<IReadOnlyList<KeyValuePair<string, string>>, bool> Uploadable { get; set; }
         public IReadOnlyList<RecordingUpload> Recordings => entries;
         public bool Configured => !string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(apiKey);
         public bool Consent => !requireConsent || state.consent;
@@ -239,7 +243,10 @@ namespace NativeRuntimeRecorder.Upload
 
         internal const string NotUploadableDetail = "Recorded without this game's upload tags (before uploads were set up), so the service would refuse it.";
 
-        bool Tagged(IReadOnlyList<KeyValuePair<string, string>> tags)
+        /// <summary>Whether <paramref name="tags"/> include a RECORDING_KEY tag and, when the uploader has an app ID, this
+        /// app's RECORDING_APP tag: what the service requires. Any key fingerprint is accepted, because after a key
+        /// rotation the service still accepts recordings made with an older key it allows.</summary>
+        public bool HasUploadTags(IReadOnlyList<KeyValuePair<string, string>> tags)
         {
             bool key = false, app = appId.Length == 0;
             foreach (var tag in tags)
@@ -250,17 +257,7 @@ namespace NativeRuntimeRecorder.Upload
             return key && app;
         }
 
-        // Tags are written in the file header, within the first few kilobytes.
-        bool Tagged(string path)
-        {
-            var head = new byte[64 * 1024];
-            var length = 0;
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                for (int read; length < head.Length && (read = stream.Read(head, length, head.Length - length)) > 0;) length += read;
-            var text = Encoding.ASCII.GetString(head, 0, length);
-            // Any key fingerprint: after a key rotation the service still accepts recordings made with an older allowed key.
-            return text.Contains(KeyTag) && (appId.Length == 0 || text.Contains(AppTag) && text.Contains(appId));
-        }
+        bool Tagged(IReadOnlyList<KeyValuePair<string, string>> tags) => (Uploadable ?? HasUploadTags)(tags);
 
         static bool ReadyToUpload(RecordingUpload entry)
         {
@@ -383,7 +380,7 @@ namespace NativeRuntimeRecorder.Upload
                 var growing = entry.source != null && !entry.source.IsCompleted;
                 // The service rejects recordings without this app's tags (for example, ones saved before uploads were set
                 // up), so those are never sent.
-                if (!checkOnly && !(entry.source != null ? Tagged(entry.source.Tags) : await Task.Run(() => Tagged(entry.Path), cancellation)))
+                if (!checkOnly && !(entry.source != null ? Tagged(entry.source.Tags) : await Task.Run(() => Tagged(RecordingTags.Read(entry.Path)), cancellation)))
                 {
                     var saved = FileRecord(entry.Name);
                     saved.notUploadable = true; saved.size = entry.Size; saved.modified = entry.modified; Save();

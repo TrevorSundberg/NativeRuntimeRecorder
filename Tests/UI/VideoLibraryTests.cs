@@ -77,10 +77,13 @@ namespace NativeRuntimeRecorder.Tests
             string saved = null;
             recorder.Saved += path => saved = path;
             var paths = new[] { Path.Combine(directory, "older.webm"), Path.Combine(directory, "newer.webm") };
+            var recordedSize = Vector2Int.zero;
             foreach (var path in paths)
             {
                 saved = null;
                 Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
+                recordedSize = new Vector2Int(recorder.Width, recorder.Height);
+                Assert.That(recorder.VideoKbps, Is.EqualTo(Mathf.RoundToInt(recorder.VideoBitsPerPixel * recorder.Width * recorder.Height * recorder.FrameRate / 1000f)).Within(1));
                 var end = Time.realtimeSinceStartup + 1.2f;
                 while (Time.realtimeSinceStartup < end) yield return null;
                 recorder.StopRecording();
@@ -129,6 +132,7 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(player.Playing, Is.True);
             Assert.That(player.CurrentTime, Is.GreaterThan(.3));
             Assert.That(Brightness(player.Texture), Is.GreaterThan(8), "The preview shows the picture, not just a running clock.");
+            Assert.That(new Vector2Int(player.Texture.width, player.Texture.height), Is.EqualTo(recordedSize), "The picture is at the recording's own resolution.");
 
             // Selecting another recording plays it; closing stops playback.
             view.Select(component.Library.Recordings[1]);
