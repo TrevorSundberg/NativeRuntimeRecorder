@@ -2,7 +2,7 @@
 
 ## 1.0.1
 
-- Scene view recording in the built-in render pipeline (). Built-in, URP and HDRP are covered by a Scene view test.
+- Scene view recording in the built-in render pipeline (`Camera.onPostRender`). Built-in, URP and HDRP are covered by a Scene view test.
 
 ## 1.0.0
 

@@ -158,7 +158,7 @@ The script downloads pinned libvpx 1.15.2, Opus 1.5.2 and libwebm sources and li
 
 ## Tests
 
-Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies. The PlayMode tests and the Scene view test need a rendering Editor: run them without , where  never resumes and Scene views never draw (the Scene view test reports itself ignored there).
+Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies. The PlayMode tests and the Scene view test need a rendering Editor, so run them without `-batchmode`. In batch mode `WaitForEndOfFrame` never resumes and Scene views never draw, and the Scene view test reports itself as ignored.
 
 ## License
 
