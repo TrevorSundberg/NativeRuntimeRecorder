@@ -109,8 +109,11 @@ namespace NativeRuntimeRecorder
         readonly EncoderSettings encoding;
         long manualStart;
         long nextExportUpdate;
-        readonly float[] audio = new float[AudioCapacity * 2];
-        readonly long[] audioIndices = new long[AudioCapacity];
+        // Audio rings are reused across sessions, so starting a recording allocates no managed memory. The reader only
+        // consumes slots this session's writer filled, so stale contents are harmless.
+        static readonly Stack<(float[] samples, long[] indices)> AudioRings = new();
+        readonly float[] audio;
+        readonly long[] audioIndices;
         internal readonly float[] opus = new float[1920];
         readonly Thread worker;
         readonly string tempDirectory;
@@ -142,6 +145,7 @@ namespace NativeRuntimeRecorder
             EncoderSettings? encoding = null)
         {
             this.encoding = encoding ?? EncoderSettings.Default;
+            lock (AudioRings) (audio, audioIndices) = AudioRings.Count > 0 ? AudioRings.Pop() : (new float[AudioCapacity * 2], new long[AudioCapacity]);
             // Stalls longer than one frame at minimumFrameRate are cut from the video and audio together.
             MaximumFrameMicroseconds = 1000000 / minimumFrameRate;
             Rolling = rolling; this.recentSeconds = recentSeconds; this.tags = tags ?? Array.Empty<KeyValuePair<string, string>>();
@@ -511,6 +515,7 @@ namespace NativeRuntimeRecorder
             worker.Join();
             exports.Dispose();
             foreach (var frame in Frames) frame.Pixels.Dispose();
+            lock (AudioRings) AudioRings.Push((audio, audioIndices));
         }
     }
 }

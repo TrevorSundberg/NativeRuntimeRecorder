@@ -9,24 +9,37 @@ namespace NativeRuntimeRecorder
     public sealed class ScreenIndicator : IRecordingIndicator
     {
         Material disc;
+        bool warmed;
 
         /// <summary>A dynamic font (an imported .ttf/.otf) to match your game's style; Unity's built-in font by default.</summary>
         public Font Font { get; set; }
 
         public void Present(RecordingStatus status)
         {
-            if (status.State == RecordingStatus.Kind.Hidden || status.Opacity <= 0) return;
+            if (status.State == RecordingStatus.Kind.Hidden || status.Opacity <= 0)
+            {
+                // Draw once, invisibly, so loading the shader, rasterizing glyphs and creating pipeline state
+                // happen before the first recording instead of hitching its first frame.
+                if (!warmed) Draw("Recording 00:00", RecordingStatus.Kind.Recording, 0);
+                return;
+            }
+            Draw(status.Text, status.State, status.Opacity);
+        }
+
+        void Draw(string text, RecordingStatus.Kind state, float opacity)
+        {
+            warmed = true;
             if (Font == null) Font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             if (disc == null) disc = new Material(Resources.Load<Shader>("NativeRuntimeRecorderIndicator")) { hideFlags = HideFlags.HideAndDontSave };
             var size = Mathf.Max(12, Screen.height / 54);
-            Font.RequestCharactersInTexture(status.Text, size);
+            Font.RequestCharactersInTexture(text, size);
             var previous = RenderTexture.active;
             RenderTexture.active = null;
             GL.PushMatrix();
             GL.LoadPixelMatrix(0, Screen.width, Screen.height, 0);
             float x = size, y = size;
-            var red = new Color(1, .25f, .2f, status.Opacity);
-            if (status.State == RecordingStatus.Kind.Recording)
+            var red = new Color(1, .25f, .2f, opacity);
+            if (state == RecordingStatus.Kind.Recording)
             {
                 disc.SetPass(0);
                 GL.Begin(GL.QUADS);
@@ -38,8 +51,8 @@ namespace NativeRuntimeRecorder
             Font.material.SetPass(0);
             GL.Begin(GL.QUADS);
             var baseline = y + size * .75f;
-            Text(status.Text, x + 1, baseline + 1, size, new Color(0, 0, 0, .6f * status.Opacity));
-            Text(status.Text, x, baseline, size, status.State == RecordingStatus.Kind.Error ? red : new Color(1, 1, 1, status.Opacity));
+            Text(text, x + 1, baseline + 1, size, new Color(0, 0, 0, .6f * opacity));
+            Text(text, x, baseline, size, state == RecordingStatus.Kind.Error ? red : new Color(1, 1, 1, opacity));
             GL.End();
             GL.PopMatrix();
             RenderTexture.active = previous;
