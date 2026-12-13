@@ -327,6 +327,56 @@ namespace NativeRuntimeRecorder.Tests
             File.Delete(depthPath);
         }
 
+        // GPU cost of the player's 3D view at 1080p, against a plain copy (what it draws straight on): written to the test log.
+        [Test]
+        public void DepthViewCostAt1080p()
+        {
+            const int width = 1920, height = 1080, repeats = 60;
+            var settings = new DepthViewSettings();
+            var material = new Material(Resources.Load<Shader>("NativeRuntimeRecorderDepthView"));
+            var color = new RenderTexture(width, height, 0);
+            var refined = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var output = new RenderTexture(width, height, 0);
+            var depth = new Texture2D(width / 2, height / 2, TextureFormat.R8, false, true);
+            var commands = new UnityEngine.Rendering.CommandBuffer();
+            var active = RenderTexture.active;
+            try
+            {
+                var levels = new byte[depth.width * depth.height];
+                for (var i = 0; i < levels.Length; ++i) levels[i] = (byte)(32 + (i % depth.width * 7 + i / depth.width * 3) % 200);
+                depth.SetPixelData(levels, 0); depth.Apply();
+                Graphics.Blit(Texture2D.grayTexture, color);
+                var offset = settings.Offset(new Vector2(1, .5f), (float)width / height);
+                material.SetTexture("_Depth", depth);
+                material.SetFloat("_FilterRadius", settings.FilterRadius); material.SetFloat("_ColorWeight", settings.ColorWeight);
+                material.SetFloat("_Focus", settings.Focus); material.SetTexture("_Refined", refined); material.SetVector("_Offset", offset);
+                material.SetFloat("_Steps", settings.Steps(offset, width, height)); material.SetFloat("_EdgeBlur", settings.EdgeBlur);
+                material.SetFloat("_Aspect", (float)width / height);
+                double Milliseconds(System.Action<UnityEngine.Rendering.CommandBuffer> pass)
+                {
+                    for (var round = 0; round < 2; ++round) // The first round warms up.
+                    {
+                        commands.Clear();
+                        for (var i = 0; i < repeats; ++i) pass(commands);
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
+                        Graphics.ExecuteCommandBuffer(commands);
+                        UnityEngine.Rendering.AsyncGPUReadback.Request(output, 0, 0, 1, 0, 1, 0, 1).WaitForCompletion();
+                        if (round == 1) return watch.Elapsed.TotalMilliseconds / repeats;
+                    }
+                    return 0;
+                }
+                var copy = Milliseconds(c => c.Blit(color, output));
+                var refine = Milliseconds(c => c.Blit(color, refined, material, 0));
+                var view = Milliseconds(c => c.Blit(color, output, material, 1));
+                var report = $"1080p, {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}): copy {copy:F3} ms, refine {refine:F3} ms (once per video frame), " +
+                    $"view {view:F3} ms with {settings.Steps(offset, width, height)} steps (each frame the view turns)";
+                Debug.Log("[DepthViewCost] " + report);
+                TestContext.WriteLine(report);
+                Assert.That(view + refine, Is.LessThan(16), "The 3D view fits in a 60 Hz frame.");
+            }
+            finally { RenderTexture.active = active; commands.Release(); Object.DestroyImmediate(material); color.Release(); refined.Release(); output.Release(); Object.DestroyImmediate(depth); }
+        }
+
         static Color32[] Pixels(Texture texture)
         {
             var target = (RenderTexture)texture;
