@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Scene view recording in the built-in render pipeline (). Built-in, URP and HDRP are covered by a Scene view test.
+
 ## 1.0.0
 
 - Runtime screen and audio recording to VP9/Opus WebM, with GPU colour conversion, asynchronous readback, and background encoding, muxing and file IO.

@@ -1,6 +1,6 @@
 {
   "name": "com.trevorsundberg.native-runtime-recorder",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "displayName": "Native Runtime Recorder",
   "description": "Records gameplay video and audio to VP9/Opus WebM files at runtime. GPU colour conversion and asynchronous readback keep the main thread free; encoding and file IO run on background threads. Works with URP, HDRP and the built-in pipeline. Includes a VP9/Opus playback component and an optional resumable cloud upload module. Native plugins for Windows (x64, ARM64), macOS, Linux, Android and iOS.",
   "unity": "2022.3",

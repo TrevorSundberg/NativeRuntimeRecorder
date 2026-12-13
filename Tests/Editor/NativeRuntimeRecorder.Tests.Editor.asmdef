@@ -3,6 +3,7 @@
     "rootNamespace": "NativeRuntimeRecorder.Tests",
     "references": [
         "NativeRuntimeRecorder",
+        "NativeRuntimeRecorder.Editor",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

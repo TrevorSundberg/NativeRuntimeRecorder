@@ -20,7 +20,7 @@ https://github.com/TrevorSundberg/NativeRuntimeRecorder.git
 or add it to `Packages/manifest.json`:
 
 ```json
-"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.0.0"
+"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.0.1"
 ```
 
 Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.
@@ -158,7 +158,7 @@ The script downloads pinned libvpx 1.15.2, Opus 1.5.2 and libwebm sources and li
 
 ## Tests
 
-Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies.
+Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies. The PlayMode tests and the Scene view test need a rendering Editor: run them without , where  never resumes and Scene views never draw (the Scene view test reports itself ignored there).
 
 ## License
 

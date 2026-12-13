@@ -73,6 +73,8 @@ namespace NativeRuntimeRecorder.Editor
             EditorApplication.update += Update;
             SceneView.duringSceneGui += SceneGui;
             RenderPipelineManager.endCameraRendering += CameraRendered;
+            // The built-in pipeline raises Camera.onPostRender instead; scriptable pipelines never do.
+            Camera.onPostRender += camera => CameraRendered(default, camera);
             AssemblyReloadEvents.beforeAssemblyReload += Cleanup;
             EditorApplication.quitting += Cleanup;
             EditorApplication.playModeStateChanged += PlayModeChanged;
