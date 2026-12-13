@@ -2,6 +2,7 @@
     "name": "NativeRuntimeRecorder.Upload.Editor",
     "rootNamespace": "NativeRuntimeRecorder.Upload.Editor",
     "references": [
+        "NativeRuntimeRecorder",
         "NativeRuntimeRecorder.Upload"
     ],
     "includePlatforms": [

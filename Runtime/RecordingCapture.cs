@@ -66,7 +66,7 @@ namespace NativeRuntimeRecorder
 
         internal void Capture(RecordingSession session, RenderTexture viewport = null, RecordingCursor cursor = null, Vector2? pointer = null)
         {
-            if (!session.Ready || session.Stopping || session.Finished) return;
+            if (!session.Ready || session.CaptureEnded || session.Finished) return;
             var captureFrame = (long)(session.Elapsed * frameRate);
             if (captureFrame < nextCaptureFrame) return;
             session.SkippedFrames += (int)(captureFrame - nextCaptureFrame);

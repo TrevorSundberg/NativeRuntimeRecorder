@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+- **Video library UI.** `VideoLibraryComponent` opens an in-game library with Ctrl+F9: recordings, playback with a seek bar, upload status and progress, and the upload consent question. **Window › Native Runtime Recorder › Video Library** (also Ctrl+F9) shows it in the Editor, including saved upload status outside Play Mode. The UI is separate from the APIs it uses (`RecordingLibrary`, `RecordingPlayer`, `RecordingLibrary.Sharing`), lives in the `NativeRuntimeRecorder.UI` assemblies, and is removed by `NRR_DISABLE_UI`.
+- `ScreenRecorderComponent` and `VideoLibraryComponent` have an **Availability** setting (Always, or Unity Editor only), and hotkeys take exact modifier keys (`HotkeyModifiers`). The components and `ScreenIndicator` moved to the UI assembly. Their GUIDs are unchanged, so scenes and prefabs keep working; assembly definitions that use them from code need a reference to `NativeRuntimeRecorder.UI`.
+- Upload status is a typed `SharingStatus` with the same labels everywhere: Waiting to sync, Uploading 42%, Validating, Synced, Rejected, Not uploadable…
+- Uploads write a `RECORDING_KEY` tag (a fingerprint of the API key) next to `RECORDING_APP`. Files without the tags are never sent (Not uploadable). Rejections keep the service's reason (`RecordingUpload.Detail`). Retries after network errors log information instead of warnings.
+- `ScreenRecorder.ApplyTags()` restarts the rolling buffer with changed tags, so an uploader configured after the buffer started still tags every saved recording.
+- Fixed: stopping a recording before its first frame was encoded (a quick double press) failed with "No encoded frames are ready to save"; it now saves a playable file. Save Recent on a just-started buffer waits for its first audio.
+- Fixed: `RecordingPlayer` could show a black picture after its material was reset (for example by an asset refresh in Play Mode).
+- Fixed: a shader compiler warning in the colour conversion compute shader.
+
 ## 1.1.0
 
 - Recordings are always at the actual resolution, with no scaling or letterboxing, in players, in Play Mode and in the Scene view. The `Width`/`Height` options are removed; `ScreenRecorder.Width`/`Height` and `SceneViewRecorder.Width`/`Height` report the recording's size. Any size from 16 to 16384 works, including odd sizes. After a window resize the rolling buffer restarts at the new size.

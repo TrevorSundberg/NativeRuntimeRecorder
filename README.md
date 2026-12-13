@@ -6,7 +6,8 @@ Record gameplay video and audio to VP9/Opus WebM files at runtime, in players an
 - **Any render pipeline.** Captures the final back buffer after rendering, so it works with URP, HDRP and the built-in pipeline. The Scene view recorder supports all three.
 - **Always-on replay buffer.** Optionally keep the last N seconds encoded on disk and save them at any time, without interrupting a manual recording.
 - **Progressive files.** Manual recordings are written while recording. Fixed 8 MiB parts are sealed as they fill, so they can be uploaded before the recording ends.
-- **Playback.** `RecordingPlayer` plays recordings (VP9/Opus decoded natively on a worker thread) or any format Unity supports into a texture, for in-game video libraries.
+- **Playback.** `RecordingPlayer` plays recordings (VP9/Opus decoded natively on a worker thread) or any format Unity supports into a texture.
+- **Video library.** An optional in-game screen (Ctrl+F9) to watch recordings and see their upload status, also available as an Editor window. It is built on public APIs, so a game can replace it with its own screen.
 - **Optional uploads.** A separate assembly provides resumable, consent-gated uploads to a compatible video service. It is compiled out with one define and does nothing without an API key.
 
 ## Install
@@ -20,7 +21,7 @@ https://github.com/TrevorSundberg/NativeRuntimeRecorder.git
 or add it to `Packages/manifest.json`:
 
 ```json
-"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.0.1"
+"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v1.2.0"
 ```
 
 Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.
@@ -31,11 +32,14 @@ Every feature is a plain C# API, plus a component that exposes the same settings
 
 | Component (Add Component › Native Runtime Recorder) | Wraps | Settings |
 | --- | --- | --- |
-| **Screen Recorder** (`ScreenRecorderComponent`) | `ScreenRecorder` | `RecorderOptions`, hotkeys, indicator font |
-| **Recording Uploader** (`RecordingUploaderComponent`) | `RecordingUploader` | Endpoint, API key, app ID, consent |
+| **Screen Recorder** (`ScreenRecorderComponent`) | `ScreenRecorder` | Availability, `RecorderOptions`, hotkeys and modifiers, indicator font |
+| **Video Library** (`VideoLibraryComponent`) | `VideoLibraryView` over `RecordingLibrary` and `RecordingPlayer` | Availability, hotkey (Ctrl+F9), font, sorting order, cursor unlock |
+| **Recording Uploader** (`RecordingUploaderComponent`) | `RecordingUploader` | Endpoint, API key, app ID, consent and its message |
 | **Recording Player** (`RecordingPlayer`) | the native decoder | Output size, autoplay, loop, volume |
 
-Put a **Screen Recorder** on a GameObject in your first scene (or a persistent prefab) and you have F9 to record and F10 to save recent history, with no code. Components apply their settings in `OnEnable`. From code, `ScreenRecorder.Instance.Apply(options)` does the same.
+Put a **Screen Recorder** and a **Video Library** on a GameObject in your first scene (or a persistent prefab) and you have F9 to record, F10 to save recent history and Ctrl+F9 to watch recordings, with no code. Components apply their settings in `OnEnable`. From code, `ScreenRecorder.Instance.Apply(options)` does the same.
+
+The UI components have an **Availability** setting: **Always** (the default: in the Editor and in player builds) or **Unity Editor only** (inert in player builds). To turn one off, disable or remove the component. The default UI lives in its own assemblies (`NativeRuntimeRecorder.UI`, `NativeRuntimeRecorder.UI.Editor`); the scripting define `NRR_DISABLE_UI` removes them, leaving the recording, playback and upload APIs.
 
 ## Record in game
 
@@ -52,7 +56,7 @@ recorder.Failed += error => Debug.LogWarning(error);
 
 Files go to the user's Videos folder (`<Videos>/<productName>`), or `persistentDataPath` on mobile. The active `AudioListener` is found automatically, or call `AttachAudioListener`. The audio tap is an `OnAudioFilterRead` component, so the listener's GameObject must not also hold an `AudioSource`.
 
-`recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags.
+`recorder.Tags["NAME"] = "value"` writes metadata into the recordings' WebM tags. Tags are fixed when a buffer starts; after changing them while always recording, call `recorder.ApplyTags()` to restart the rolling buffer with them (a manual recording in progress keeps its tags).
 
 ### Settings
 
@@ -71,7 +75,7 @@ Frame pacing is opt-in, because games usually set `Application.targetFrameRate` 
 
 ### Input
 
-Hotkeys and the recorded cursor position use Rewired when `NRR_REWIRED` (or `REWIRED`) is defined, then the Input System package when it is enabled, and then the legacy Input Manager. Rewired ships as DLLs, so the package cannot detect it automatically. When the Editor finds Rewired without the define, it logs a reminder. To use your own input, set the component's keys to None and call `ToggleRecording`/`SaveRecent`, or set `ScreenRecorder.CursorPosition`.
+Each hotkey has a key and exact modifier keys (`HotkeyModifiers`: Control, Shift, Alt, Command). Hotkeys and the recorded cursor position use Rewired when `NRR_REWIRED` (or `REWIRED`) is defined, then the Input System package when it is enabled, and then the legacy Input Manager. Rewired ships as DLLs, so the package cannot detect it automatically. When the Editor finds Rewired without the define, it logs a reminder. To use your own input, set the component's keys to None and call `ToggleRecording`/`SaveRecent`, or set `ScreenRecorder.CursorPosition`.
 
 ### Recording indicator
 
@@ -108,6 +112,27 @@ player.Seek(0.5f); player.Pause(); player.Play();
 
 The audio plays through an `AudioSource` added to the same GameObject.
 
+## Video library
+
+**In game:** add **Native Runtime Recorder › Video Library** (`VideoLibraryComponent`). Ctrl+F9 (configurable) opens a full-screen overlay listing the recordings in `ScreenRecorder.OutputDirectory`, newest first, with a player, seek bar, upload status and progress, the upload consent question, **Refresh** and **Open folder**. Escape, the close button or a click outside closes it. While it is open the cursor is unlocked and shown, then restored. `Open()`, `Close()`, `Toggle()`, `IsOpen` and the `Opened`/`Closed` events let a game pause its input. The overlay is a UI Toolkit panel drawn after your game's UI; like any on-screen UI, it is in the video if you record while it is open.
+
+**In the Editor:** **Window › Native Runtime Recorder › Video Library**, or Ctrl+F9 (Cmd+F9 on macOS; rebindable in Edit › Shortcuts). In Play Mode the same shortcut toggles the game's own library, when it has one. Outside Play Mode the window shows each recording's last saved upload status; uploads themselves run in the game.
+
+Upload status uses the same words everywhere (`SharingStatus.Label`): Recording, Waiting to sync, Preparing, Uploading 42%, Validating, Synced, Rejected (with the service's reason), Waiting to retry, Paused and Not uploadable.
+
+**Your own screen:** the default view uses only public APIs:
+
+```csharp
+var library = new RecordingLibrary();          // ScreenRecorder.OutputDirectory unless you pass a folder.
+library.Changed += () => Show(library.Recordings); // Path, Name, Size, Modified, InProgress; call library.Refresh() to rescan.
+var sharing = RecordingLibrary.Sharing;        // Null without the upload module; RecordingLibrary.SharingChanged when it changes.
+SharingStatus status = sharing?.GetStatus(file.Path) ?? default; // State, Progress, Detail, Label.
+if (sharing is { ConsentPending: true }) AskPlayer(sharing.ConsentMessage); // Then sharing.SetConsent(bool).
+player.Open(file.Path);                        // A RecordingPlayer, as above.
+```
+
+`VideoLibraryView` is a plain `VisualElement`: add it to your own UI Toolkit hierarchy with `new VideoLibraryView(library, player)`. Its USS classes all start with `nrr-` (see `UI/Resources/NativeRuntimeRecorderLibrary.uss`), so a style sheet of your own can restyle it.
+
 ## Upload recordings (optional)
 
 The `NativeRuntimeRecorder.Upload` assembly uploads recordings to a service that implements the progressive upload protocol below. To remove it from a project entirely, add the scripting define `NRR_DISABLE_UPLOAD`.
@@ -115,6 +140,8 @@ The `NativeRuntimeRecorder.Upload` assembly uploads recordings to a service that
 1. Add **Native Runtime Recorder › Recording Uploader** to a GameObject in your first scene.
 2. Set the **Endpoint** and the **API Key** issued by the service. Without both, nothing is uploaded.
 3. Set the **App ID** with **Generate App ID** or **Use Unity Project ID**. It is sent with each upload and written into each recording as the `RECORDING_APP` tag, so the service can attribute videos to your game.
+
+Each recording also carries a `RECORDING_KEY` tag: a fingerprint of the API key (lowercase hex SHA-256 of `recording-key-v1\n` + key; `RecordingUploader.KeyFingerprint`), never the key itself, because uploaded originals can be public. The service checks both tags. Files without them (for example, ones saved before uploads were set up) are marked **Not uploadable** and never sent.
 
 Uploads start once the player consents. The uploader then retries with backoff, resumes after restarts, and pauses while `UploadAllowed` returns false:
 
@@ -136,7 +163,7 @@ All requests send `Authorization: Bearer <api key>` and receive JSON.
 - `POST /api/videos/uploads/<32 hex>/upload` with `{name, size: 0, clientId, consentVersion: 1, app?}` starts or resumes a recording that is still growing. The response is `{complete, chunkSize: 8388608, nextPart, parallelParts, uploadedParts}`.
 - `POST /api/videos/<sha256>/upload` with `{name, size, clientId, consentVersion: 1, app?}` does the same for a finished file.
 - `PUT …/parts/<n>` uploads an 8 MiB part. Every part except the last is full, and part one is sent last because its headers change until the file is finalized.
-- `POST …/complete` with `{hash, size}` finishes the upload. The response is `{validating: true}` (HTTP 202), and the client polls `POST /api/videos/<sha256>/upload` until it returns `{complete: true, size}`. HTTP 415 means rejected.
+- `POST …/complete` with `{hash, size}` finishes the upload. The response is `{validating: true}` (HTTP 202), and the client polls `POST /api/videos/<sha256>/upload` until it returns `{complete: true, size}`. HTTP 415 means rejected; its body `{error, reason, detail}` gives a reason code and a readable explanation, which the uploader keeps and shows.
 
 ## Platforms
 
@@ -160,7 +187,7 @@ The script downloads pinned libvpx 1.15.2, Opus 1.5.2 and libwebm sources and li
 
 ## Tests
 
-Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` (PlayMode) assemblies. The PlayMode tests and the Scene view test need a rendering Editor, so run them without `-batchmode`. In batch mode `WaitForEndOfFrame` never resumes and Scene views never draw, and the Scene view test reports itself as ignored.
+Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` / `NativeRuntimeRecorder.Tests.UI` (PlayMode) assemblies. Every test fails if it logs a warning or error. The PlayMode tests and the Scene view test need a rendering Editor, so run them without `-batchmode`. In batch mode `WaitForEndOfFrame` never resumes and Scene views never draw, and the Scene view test reports itself as ignored.
 
 ## License
 

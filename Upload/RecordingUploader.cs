@@ -13,7 +13,7 @@ using UnityEngine;
 
 namespace NativeRuntimeRecorder.Upload
 {
-    public enum UploadState { Private, Recording, WaitingToSync, Preparing, Uploading, Validating, Synced, Rejected, WaitingToRetry, Paused, WaitingToSave }
+    public enum UploadState { Private, Recording, WaitingToSync, Preparing, Uploading, Validating, Synced, Rejected, WaitingToRetry, Paused, WaitingToSave, NotUploadable }
 
     /// <summary>One local recording and its cloud state. Main thread only.</summary>
     public sealed class RecordingUpload
@@ -27,6 +27,8 @@ namespace NativeRuntimeRecorder.Upload
         public float Progress { get; internal set; }
         /// <summary>SHA-256 of the finished file, once hashed for upload.</summary>
         public string Hash { get; internal set; } = "";
+        /// <summary>Why the recording was rejected or cannot be sent, or the last transfer error while retrying.</summary>
+        public string Detail { get; internal set; }
         internal long modified;
         internal double retryAt;
         internal int failures;
@@ -43,10 +45,12 @@ namespace NativeRuntimeRecorder.Upload
     /// without an endpoint and API key nothing is uploaded.
     /// </summary>
     [AddComponentMenu("")]
-    public sealed class RecordingUploader : MonoBehaviour
+    public sealed class RecordingUploader : MonoBehaviour, IRecordingSharing
     {
         /// <summary>Tag written into recordings so the service can tell which app made them.</summary>
         public const string AppTag = "RECORDING_APP";
+        /// <summary>Tag holding <see cref="KeyFingerprint"/> of the upload key, which the service checks against the uploading key.</summary>
+        public const string KeyTag = "RECORDING_KEY";
         const int UploadPartSize = ProgressiveRecording.PartSize;
         static RecordingUploader instance;
         public static RecordingUploader Instance
@@ -68,20 +72,76 @@ namespace NativeRuntimeRecorder.Upload
         public bool ConsentAsked => !requireConsent || state.consentAsked;
         public string AppId => appId;
         public string Directory => directory;
+        /// <summary>Configured, consent is required, and the player has not answered yet.</summary>
+        public bool ConsentPending => Configured && requireConsent && !state.consentAsked;
+        public string ConsentMessage { get; set; } = DefaultConsentMessage;
+        public const string DefaultConsentMessage = "May we upload your saved and future recordings? They may be shown publicly.";
+
+        /// <summary>
+        /// The upload key's fingerprint for the <see cref="KeyTag"/> tag: lowercase hex SHA-256 of "recording-key-v1\n" + key.
+        /// Originals can be downloaded publicly, so the key itself is never written into a recording.
+        /// </summary>
+        public static string KeyFingerprint(string apiKey)
+        {
+            using var sha = SHA256.Create();
+            var hash = sha.ComputeHash(Encoding.UTF8.GetBytes("recording-key-v1\n" + apiKey));
+            var text = new StringBuilder(hash.Length * 2);
+            foreach (var value in hash) text.Append(value.ToString("x2"));
+            return text.ToString();
+        }
+
+        public SharingStatus GetStatus(string path)
+        {
+            foreach (var entry in entries)
+                if (string.Equals(entry.Path, path, StringComparison.OrdinalIgnoreCase))
+                    return new SharingStatus(Sharing(entry.State), entry.Progress, entry.Detail);
+            return default;
+        }
+
+        internal static SharingState Sharing(UploadState state) => state switch
+        {
+            UploadState.Recording => SharingState.Recording,
+            UploadState.WaitingToSync or UploadState.WaitingToSave => SharingState.WaitingToSync,
+            UploadState.Preparing => SharingState.Preparing,
+            UploadState.Uploading => SharingState.Uploading,
+            UploadState.Validating => SharingState.Validating,
+            UploadState.Synced => SharingState.Synced,
+            UploadState.Rejected => SharingState.Rejected,
+            UploadState.WaitingToRetry => SharingState.Retrying,
+            UploadState.Paused => SharingState.Paused,
+            UploadState.NotUploadable => SharingState.NotUploadable,
+            _ => SharingState.Private,
+        };
 
         sealed class CloudError : HttpRequestException
         {
             public readonly int Status;
-            public CloudError(int status) : base("Cloud returned HTTP " + status + ". The upload will retry.") => Status = status;
+            public readonly string Reason;
+            public CloudError(int status, string reason = null) : base(reason ?? "Cloud returned HTTP " + status + ".")
+            {
+                Status = status; Reason = reason;
+            }
         }
-        [Serializable] sealed class FileState { public string name, uploadId, hash; public long size, modified; }
-        [Serializable] sealed class SavedState
+        [Serializable] sealed class Refusal { public string error, reason, detail; }
+        [Serializable] internal sealed class Rejection { public string hash, reason; }
+        [Serializable] internal sealed class FileState { public string name, uploadId, hash; public long size, modified; public bool notUploadable; }
+        [Serializable] internal sealed class SavedState
         {
             public string clientId;
             public bool consent, consentAsked;
             public List<FileState> files = new();
             public List<string> synced = new(), rejected = new();
+            public List<Rejection> rejections = new();
+
+            internal string RejectionReason(string hash)
+            {
+                foreach (var rejection in rejections) if (rejection.hash == hash) return rejection.reason;
+                return null;
+            }
         }
+
+        /// <summary>Where the upload state is saved; the Editor reads it to show upload status outside Play Mode.</summary>
+        internal static string StatePath => System.IO.Path.Combine(Application.persistentDataPath, "NativeRuntimeRecorder", "uploads.json");
         [Serializable] sealed class Status
         {
             public bool complete, validating;
@@ -95,7 +155,7 @@ namespace NativeRuntimeRecorder.Upload
         readonly HttpClient http = new() { Timeout = TimeSpan.FromMinutes(30) };
         readonly UploadProgress uploadProgress = new();
         SavedState state = new();
-        string statePath, directory, endpoint = "", apiKey = "", appId = "";
+        string statePath, directory, endpoint = "", apiKey = "", appId = "", keyFingerprint = "";
         bool requireConsent = true;
         CancellationTokenSource transfer, validationTransfer;
         bool running, scanning, rescan, lastEligible, progressiveAvailable = true;
@@ -109,7 +169,7 @@ namespace NativeRuntimeRecorder.Upload
         {
             instance = this;
             DontDestroyOnLoad(gameObject);
-            statePath = System.IO.Path.Combine(Application.persistentDataPath, "NativeRuntimeRecorder", "uploads.json");
+            statePath = StatePath;
             if (File.Exists(statePath)) state = JsonUtility.FromJson<SavedState>(File.ReadAllText(statePath));
             if (string.IsNullOrEmpty(state.clientId)) { state.clientId = Guid.NewGuid().ToString("N"); Save(); }
             directory = ScreenRecorder.DefaultOutputDirectory();
@@ -122,6 +182,8 @@ namespace NativeRuntimeRecorder.Upload
         {
             this.endpoint = endpoint?.Trim().TrimEnd('/') ?? ""; this.apiKey = apiKey?.Trim() ?? ""; this.appId = appId?.Trim() ?? "";
             this.requireConsent = requireConsent;
+            keyFingerprint = Configured ? KeyFingerprint(this.apiKey) : "";
+            RecordingLibrary.Sharing = Configured ? this : RecordingLibrary.Sharing == (IRecordingSharing)this ? null : RecordingLibrary.Sharing;
             // Unity's Mono HttpClient uses HttpWebRequest: three parts plus a status request.
             if (Configured) ServicePointManager.FindServicePoint(new Uri(this.endpoint)).ConnectionLimit = 4;
             if (ScreenRecorder.Existing != null) Attach(ScreenRecorder.Existing);
@@ -133,7 +195,10 @@ namespace NativeRuntimeRecorder.Upload
         {
             recorder.RecordingStarted -= RecordingStarted; recorder.Saved -= RecordingSaved;
             recorder.RecordingStarted += RecordingStarted; recorder.Saved += RecordingSaved;
-            if (appId.Length > 0) recorder.Tags[AppTag] = appId;
+            if (appId.Length > 0) recorder.Tags[AppTag] = appId; else recorder.Tags.Remove(AppTag);
+            if (keyFingerprint.Length > 0) recorder.Tags[KeyTag] = keyFingerprint; else recorder.Tags.Remove(KeyTag);
+            // A buffer that started before the uploader was configured would save recordings the service rejects.
+            recorder.ApplyTags();
         }
 
         public void SetConsent(bool allowed)
@@ -170,6 +235,31 @@ namespace NativeRuntimeRecorder.Upload
             if (ConsentAsked || !InDirectory(path)) return;
             var entry = entries.Find(value => value.Path == path);
             if (entry != null) ConsentRequested?.Invoke(entry);
+        }
+
+        internal const string NotUploadableDetail = "Recorded without this game's upload tags (before uploads were set up), so the service would refuse it.";
+
+        bool Tagged(IReadOnlyList<KeyValuePair<string, string>> tags)
+        {
+            bool key = false, app = appId.Length == 0;
+            foreach (var tag in tags)
+            {
+                key |= tag.Key == KeyTag && tag.Value.Length > 0;
+                app |= tag.Key == AppTag && tag.Value == appId;
+            }
+            return key && app;
+        }
+
+        // Tags are written in the file header, within the first few kilobytes.
+        bool Tagged(string path)
+        {
+            var head = new byte[64 * 1024];
+            var length = 0;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                for (int read; length < head.Length && (read = stream.Read(head, length, head.Length - length)) > 0;) length += read;
+            var text = Encoding.ASCII.GetString(head, 0, length);
+            // Any key fingerprint: after a key rotation the service still accepts recordings made with an older allowed key.
+            return text.Contains(KeyTag) && (appId.Length == 0 || text.Contains(AppTag) && text.Contains(appId));
         }
 
         static bool ReadyToUpload(RecordingUpload entry)
@@ -212,11 +302,15 @@ namespace NativeRuntimeRecorder.Upload
                         State = Consent ? UploadState.WaitingToSync : UploadState.Private, uploadId = saved.uploadId,
                     };
                     // A cached hash is keyed by identity and immutable size/time; the service still verifies it.
-                    if (saved.size == entry.Size && saved.modified == entry.modified && saved.hash?.Length == 64)
+                    if (saved.size == entry.Size && saved.modified == entry.modified)
                     {
-                        entry.Hash = saved.hash;
-                        if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; }
-                        else if (state.rejected.Contains(entry.Hash)) entry.State = UploadState.Rejected;
+                        if (saved.notUploadable) { entry.State = UploadState.NotUploadable; entry.Detail = NotUploadableDetail; }
+                        else if (saved.hash?.Length == 64)
+                        {
+                            entry.Hash = saved.hash;
+                            if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; }
+                            else if (state.rejected.Contains(entry.Hash)) { entry.State = UploadState.Rejected; entry.Detail = state.RejectionReason(entry.Hash); }
+                        }
                     }
                     entries.Add(entry);
                 }
@@ -255,7 +349,8 @@ namespace NativeRuntimeRecorder.Upload
             {
                 lastEligible = eligible;
                 foreach (var entry in entries)
-                    if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Uploading)
+                    if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Uploading &&
+                        entry.State != UploadState.NotUploadable)
                     {
                         if (eligible && entry.State != UploadState.Validating) entry.retryAt = 0;
                         entry.State = !Consent ? UploadState.Private : eligible ? (entry.source != null && !entry.source.IsCompleted ? UploadState.Recording : UploadState.WaitingToSync) : UploadState.Paused;
@@ -272,7 +367,7 @@ namespace NativeRuntimeRecorder.Upload
             if (now >= nextScan) { nextScan = now + 60; Refresh(); return; }
             foreach (var entry in entries)
                 if (entry.State != UploadState.Synced && entry.State != UploadState.Rejected && entry.State != UploadState.Validating &&
-                    entry != checking && ReadyToUpload(entry) && entry.retryAt <= now) { Upload(entry); break; }
+                    entry.State != UploadState.NotUploadable && entry != checking && ReadyToUpload(entry) && entry.retryAt <= now) { Upload(entry); break; }
         }
 
         async void Upload(RecordingUpload entry, bool checkOnly = false)
@@ -286,6 +381,15 @@ namespace NativeRuntimeRecorder.Upload
                 if (!checkOnly) { entry.State = UploadState.Preparing; Publish(); }
                 RequireEligible(cancellation);
                 var growing = entry.source != null && !entry.source.IsCompleted;
+                // The service rejects recordings without this app's tags (for example, ones saved before uploads were set
+                // up), so those are never sent.
+                if (!checkOnly && !(entry.source != null ? Tagged(entry.source.Tags) : await Task.Run(() => Tagged(entry.Path), cancellation)))
+                {
+                    var saved = FileRecord(entry.Name);
+                    saved.notUploadable = true; saved.size = entry.Size; saved.modified = entry.modified; Save();
+                    entry.State = UploadState.NotUploadable; entry.Detail = NotUploadableDetail;
+                    return;
+                }
                 if (!growing && entry.source != null)
                 {
                     var file = new FileInfo(entry.Path);
@@ -366,7 +470,7 @@ namespace NativeRuntimeRecorder.Upload
                 }
                 if (!status.complete || status.size != entry.Size) throw new InvalidDataException("Cloud did not confirm the video.");
                 state.synced.Add(entry.Hash); Save();
-                entry.State = UploadState.Synced; entry.Progress = 1; entry.failures = 0;
+                entry.State = UploadState.Synced; entry.Progress = 1; entry.failures = 0; entry.Detail = null;
             }
             // HttpClient disposal can surface a different exception while shutting down.
             catch (Exception) when (cancellation.IsCancellationRequested)
@@ -385,15 +489,20 @@ namespace NativeRuntimeRecorder.Upload
             catch (Exception error)
             {
                 entry.sessionKnown = false;
-                if (error is CloudError { Status: 415 })
+                if (error is CloudError { Status: 415 } refused)
                 {
-                    state.rejected.Add(entry.Hash); Save();
-                    entry.State = UploadState.Rejected; Warn(entry.Name, error); return;
+                    state.rejected.Add(entry.Hash);
+                    state.rejections.Add(new Rejection { hash = entry.Hash, reason = refused.Reason });
+                    Save();
+                    entry.State = UploadState.Rejected; entry.Detail = refused.Reason;
+                    Debug.LogWarning($"Recording upload rejected ({entry.Name}): {refused.Reason ?? "no reason given"}");
+                    return;
                 }
                 if (error is CloudError { Status: 422 }) entry.Hash = "";
-                entry.State = UploadState.WaitingToRetry;
+                entry.State = UploadState.WaitingToRetry; entry.Detail = error.Message;
                 entry.retryAt = Time.realtimeSinceStartupAsDouble + Math.Min(300, 5 * Math.Pow(2, Math.Min(entry.failures++, 6)));
-                Warn(entry.Name, error);
+                // Being offline is routine: the upload resumes by itself, so this is information, not a warning.
+                Debug.Log($"Recording upload will retry ({entry.Name}): {error.Message}");
             }
             finally
             {
@@ -446,7 +555,17 @@ namespace NativeRuntimeRecorder.Upload
             using var request = new HttpRequestMessage(method, endpoint + route) { Content = content };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw new CloudError((int)response.StatusCode);
+            if (!response.IsSuccessStatusCode)
+            {
+                var status = (int)response.StatusCode;
+                if (status != 415) throw new CloudError(status);
+                // A rejection names its reason so the player (and the developer) can see why.
+                var refusal = JsonUtility.FromJson<Refusal>(await response.Content.ReadAsStringAsync().ConfigureAwait(false) is { Length: > 0 } body && body[0] == '{' ? body : "{}");
+                // For example "Recording key tag (RECORDING_KEY) missing (key_missing)".
+                var reason = string.IsNullOrEmpty(refusal.detail) ? refusal.reason ?? refusal.error
+                    : string.IsNullOrEmpty(refusal.reason) ? refusal.detail : refusal.detail + " (" + refusal.reason + ")";
+                throw new CloudError(status, reason);
+            }
             return JsonUtility.FromJson<Status>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
         }
 
@@ -473,6 +592,7 @@ namespace NativeRuntimeRecorder.Upload
         void OnDestroy()
         {
             ScreenRecorder.Created -= Attach;
+            if (RecordingLibrary.Sharing == (IRecordingSharing)this) RecordingLibrary.Sharing = null;
             transfer?.Cancel(); validationTransfer?.Cancel(); http.Dispose();
             if (instance == this) instance = null;
         }

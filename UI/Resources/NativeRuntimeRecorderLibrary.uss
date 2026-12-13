@@ -1,0 +1,337 @@
+/* Native Runtime Recorder video library. Override these classes in your own style sheet to restyle it. */
+
+.nrr-backdrop {
+    position: absolute;
+    left: 0; top: 0; right: 0; bottom: 0;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(4, 6, 9, 0.7);
+}
+
+.nrr-backdrop > .nrr-library {
+    flex-grow: 0;
+    flex-shrink: 0;
+    width: 78%;
+    height: 82%;
+    max-width: 1500px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: rgba(255, 255, 255, 0.09);
+}
+
+.nrr-library {
+    flex-grow: 1;
+    padding: 22px 26px 22px 26px;
+    background-color: rgb(16, 18, 23);
+    color: rgb(232, 234, 238);
+    font-size: 15px;
+}
+
+.nrr-header {
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    margin-bottom: 16px;
+}
+
+.nrr-title {
+    font-size: 26px;
+    -unity-font-style: bold;
+    color: rgb(245, 246, 248);
+    margin: 0 14px 0 0;
+    padding: 0;
+}
+
+.nrr-subtitle {
+    color: rgb(146, 152, 163);
+    margin: 4px 0 0 0;
+    padding: 0;
+}
+
+.nrr-spacer { flex-grow: 1; }
+
+.nrr-library .nrr-button {
+    height: 34px;
+    margin: 0 0 0 10px;
+    padding: 0 16px;
+    border-width: 1px;
+    border-color: rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: rgb(232, 234, 238);
+    font-size: 14px;
+    -unity-text-align: middle-center;
+}
+
+.nrr-library .nrr-button:hover { background-color: rgba(255, 255, 255, 0.13); }
+.nrr-library .nrr-button:active { background-color: rgba(255, 255, 255, 0.20); }
+
+.nrr-library .nrr-button--primary {
+    background-color: rgb(229, 62, 50);
+    border-color: rgb(229, 62, 50);
+    color: rgb(255, 255, 255);
+    -unity-font-style: bold;
+}
+
+.nrr-library .nrr-button--primary:hover { background-color: rgb(244, 84, 72); }
+
+.nrr-library .nrr-icon-button {
+    width: 34px;
+    height: 34px;
+    margin: 0 0 0 10px;
+    padding: 9px;
+    border-width: 0;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: rgb(232, 234, 238);
+}
+
+.nrr-library .nrr-icon-button:hover { background-color: rgba(255, 255, 255, 0.14); }
+
+.nrr-icon {
+    flex-grow: 1;
+    color: rgb(232, 234, 238);
+}
+
+.nrr-consent {
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    margin-bottom: 16px;
+    padding: 12px 14px 12px 18px;
+    border-radius: 10px;
+    border-left-width: 3px;
+    border-color: rgb(229, 62, 50);
+    background-color: rgba(229, 62, 50, 0.12);
+}
+
+.nrr-consent-text {
+    flex-grow: 1;
+    flex-shrink: 1;
+    white-space: normal;
+    margin: 0 12px 0 0;
+    padding: 0;
+}
+
+.nrr-body {
+    flex-direction: row;
+    flex-grow: 1;
+    min-height: 0;
+}
+
+.nrr-list-pane {
+    width: 34%;
+    min-width: 280px;
+    flex-shrink: 0;
+    margin-right: 20px;
+}
+
+.nrr-list {
+    flex-grow: 1;
+    border-radius: 10px;
+    background-color: rgb(23, 26, 32);
+}
+
+.nrr-list .unity-scroll-view,
+.nrr-list .unity-collection-view__scroll-view,
+.nrr-list .unity-scroll-view__content-viewport,
+.nrr-list .unity-scroll-view__content-container {
+    background-color: rgba(0, 0, 0, 0);
+}
+
+.nrr-list .unity-collection-view__item {
+    background-color: rgba(0, 0, 0, 0);
+}
+
+.nrr-list .unity-collection-view__item:hover {
+    background-color: rgb(31, 34, 41);
+}
+
+.nrr-list .unity-collection-view__item--selected,
+.nrr-list .unity-collection-view__item--selected:hover,
+.nrr-list:focus .unity-collection-view__item--selected {
+    background-color: rgb(52, 30, 32);
+}
+
+.nrr-row {
+    flex-grow: 1;
+    flex-direction: row;
+    align-items: center;
+    padding: 0 12px 0 14px;
+    border-left-width: 3px;
+    border-color: rgba(0, 0, 0, 0);
+}
+
+.unity-collection-view__item--selected .nrr-row { border-color: rgb(229, 62, 50); }
+
+.nrr-row-text {
+    flex-grow: 1;
+    flex-shrink: 1;
+    overflow: hidden;
+}
+
+.nrr-row-name {
+    margin: 0; padding: 0;
+    color: rgb(236, 238, 242);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.nrr-row-meta {
+    margin: 3px 0 0 0; padding: 0;
+    font-size: 12px;
+    color: rgb(134, 140, 151);
+}
+
+.nrr-row-state {
+    flex-shrink: 0;
+    align-items: flex-end;
+    margin-left: 10px;
+}
+
+.nrr-pill {
+    margin: 0; padding: 3px 9px;
+    border-radius: 10px;
+    font-size: 11px;
+    color: rgb(210, 214, 222);
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.nrr-pill--good { color: rgb(129, 214, 156); background-color: rgba(84, 190, 118, 0.15); }
+.nrr-pill--bad { color: rgb(255, 128, 117); background-color: rgba(229, 62, 50, 0.16); }
+.nrr-pill--busy { color: rgb(255, 200, 128); background-color: rgba(255, 170, 60, 0.14); }
+.nrr-pill--muted { color: rgb(150, 156, 167); background-color: rgba(255, 255, 255, 0.05); }
+
+.nrr-progress {
+    width: 84px;
+    height: 3px;
+    margin-top: 6px;
+    border-radius: 2px;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.nrr-progress-fill {
+    height: 100%;
+    border-radius: 2px;
+    background-color: rgb(229, 62, 50);
+}
+
+.nrr-empty {
+    position: absolute;
+    left: 0; right: 0; top: 40%;
+    -unity-text-align: middle-center;
+    white-space: normal;
+    color: rgb(134, 140, 151);
+    padding: 0 24px;
+}
+
+.nrr-player {
+    flex-grow: 1;
+    min-width: 0;
+}
+
+.nrr-preview {
+    flex-grow: 1;
+    border-radius: 10px;
+    overflow: hidden;
+    background-color: rgb(0, 0, 0);
+}
+
+.nrr-video {
+    position: absolute;
+    left: 0; top: 0; right: 0; bottom: 0;
+}
+
+.nrr-overlay {
+    position: absolute;
+    left: 0; top: 0; right: 0; bottom: 0;
+    align-items: center;
+    justify-content: center;
+}
+
+.nrr-overlay-button {
+    width: 76px;
+    height: 76px;
+    padding: 24px 22px 24px 28px;
+    border-radius: 38px;
+    background-color: rgba(10, 12, 16, 0.66);
+    border-width: 1px;
+    border-color: rgba(255, 255, 255, 0.16);
+}
+
+.nrr-message {
+    position: absolute;
+    left: 0; right: 0; top: 46%;
+    -unity-text-align: middle-center;
+    white-space: normal;
+    color: rgb(170, 176, 186);
+    padding: 0 30px;
+}
+
+.nrr-controls {
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    margin-top: 12px;
+}
+
+.nrr-controls > .nrr-icon-button { margin-left: 0; }
+
+.nrr-time {
+    width: 112px;
+    margin: 0 10px 0 12px;
+    padding: 0;
+    color: rgb(190, 195, 204);
+    -unity-text-align: middle-left;
+}
+
+.nrr-seek {
+    flex-grow: 1;
+    margin: 0;
+}
+
+.nrr-seek .unity-base-slider__tracker {
+    height: 5px;
+    margin-top: -2px;
+    border-width: 0;
+    border-radius: 3px;
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+.nrr-seek .unity-base-slider__dragger {
+    width: 16px;
+    height: 16px;
+    margin-top: -7px;
+    border-width: 0;
+    border-radius: 8px;
+    background-color: rgb(229, 62, 50);
+}
+
+.nrr-seek .unity-base-slider__dragger-border { display: none; }
+
+.nrr-details {
+    flex-shrink: 0;
+    margin: 10px 0 0 0;
+    padding: 0;
+    color: rgb(134, 140, 151);
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.nrr-status-detail {
+    flex-shrink: 0;
+    margin: 6px 0 0 0;
+    padding: 0;
+    color: rgb(190, 195, 204);
+    font-size: 13px;
+    white-space: normal;
+}
+
+.nrr-status-detail--bad { color: rgb(255, 128, 117); }
+
+/* Narrow windows stack the list under the player. */
+.nrr-narrow .nrr-body { flex-direction: column-reverse; }
+.nrr-narrow .nrr-list-pane { width: auto; min-width: 0; height: 38%; margin: 16px 0 0 0; }

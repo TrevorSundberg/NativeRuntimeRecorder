@@ -31,7 +31,8 @@ namespace NativeRuntimeRecorder.Tests
             internal readonly ConcurrentDictionary<int, byte[]> Parts = new();
             internal readonly ConcurrentDictionary<int, long> PartTimes = new();
             internal readonly ConcurrentQueue<string> Errors = new();
-            internal volatile string Authorization, App, CompletedHash;
+            internal volatile string Authorization, App, CompletedHash, Rejection;
+            internal readonly ConcurrentQueue<string> Checked = new();
             internal long CompletedSize;
             readonly Stopwatch clock = Stopwatch.StartNew();
             internal long Now => clock.ElapsedMilliseconds;
@@ -90,8 +91,12 @@ namespace NativeRuntimeRecorder.Tests
                     CompletedSize = long.Parse(Regex.Match(json, "\"size\":([0-9]+)").Groups[1].Value);
                     Reply(context, 202, "{\"validating\":true,\"size\":" + CompletedSize + "}");
                 }
-                else if (Regex.IsMatch(path, "^/api/videos/[a-f0-9]{64}/upload$"))
-                    Reply(context, 200, "{\"complete\":true,\"size\":" + CompletedSize + "}");
+                else if ((match = Regex.Match(path, "^/api/videos/([a-f0-9]{64})/upload$")).Success)
+                {
+                    Checked.Enqueue(match.Groups[1].Value);
+                    if (Rejection != null) Reply(context, 415, Rejection);
+                    else Reply(context, 200, "{\"complete\":true,\"size\":" + CompletedSize + "}");
+                }
                 else Reply(context, 404, "{}");
             }
 
@@ -125,6 +130,10 @@ namespace NativeRuntimeRecorder.Tests
         GameObject scene;
         FakeService service;
         string directory;
+        LogGuard log;
+
+        [SetUp]
+        public void SetUp() => log = new LogGuard();
 
         [TearDown]
         public void TearDown()
@@ -133,6 +142,7 @@ namespace NativeRuntimeRecorder.Tests
             if (RecordingUploader.Existing != null) Object.Destroy(RecordingUploader.Existing.gameObject);
             if (ScreenRecorder.Existing != null) Object.Destroy(ScreenRecorder.Existing.gameObject);
             service?.Dispose();
+            log.AssertClean();
         }
 
         [UnityTest, Timeout(120000)]
@@ -178,7 +188,57 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(reassembled.SequenceEqual(file), Is.True, "Sealed parts changed after upload.");
             using (var sha = SHA256.Create())
                 Assert.That(service.CompletedHash, Is.EqualTo(BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant()));
-            Assert.That(Encoding.ASCII.GetString(file), Does.Contain("RECORDING_APP").And.Contain("test-app_1.0"));
+            // The service checks RECORDING_KEY against the uploading key; this is its documented format for "test-key".
+            const string fingerprint = "237b69abeafe69e117ffb09a04831c0efc9fb9ed64409a55a50f229825345bff";
+            Assert.That(RecordingUploader.KeyFingerprint("test-key"), Is.EqualTo(fingerprint));
+            Assert.That(Encoding.ASCII.GetString(file), Does.Contain("RECORDING_APP").And.Contain("test-app_1.0")
+                .And.Contain(RecordingUploader.KeyTag).And.Contain(fingerprint).And.Not.Contain("test-key"));
+            Assert.That(RecordingLibrary.Sharing, Is.SameAs(uploader));
+            Directory.Delete(directory, true);
+        }
+
+        // Files without this app's tags are never sent, and a rejection keeps the service's reason for the player to see.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator UntaggedFilesStayLocalAndRejectionsExplainWhy()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            service = new FakeService { Rejection = "{\"error\":\"Recording validation failed\",\"reason\":\"key_mismatch\",\"detail\":\"Recording key does not match\"}" };
+            directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", "upload-" + Guid.NewGuid().ToString("N"));
+            scene = new GameObject("Upload fixture", typeof(Camera), typeof(AudioListener));
+            log.Allow("Recording upload rejected");
+            var recorder = ScreenRecorder.Instance;
+            recorder.OutputDirectory = directory;
+            var saved = new System.Collections.Generic.List<string>();
+            recorder.Saved += saved.Add;
+            var paths = new[] { Path.Combine(directory, "untagged.webm"), Path.Combine(directory, "tagged.webm") };
+            for (var i = 0; i < paths.Length; ++i)
+            {
+                // The first recording predates the uploader, like recordings saved before uploads were set up.
+                if (i == 1) RecordingUploader.Instance.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+                Assert.That(recorder.StartRecordingTo(paths[i]), Is.True, recorder.LastError);
+                var begin = Time.realtimeSinceStartup;
+                while (Time.realtimeSinceStartup - begin < 1.2f) yield return null;
+                recorder.StopRecording();
+                while (saved.Count <= i && Time.realtimeSinceStartup - begin < 30) yield return null;
+                while (recorder.IsBusy) yield return null;
+            }
+            var uploader = RecordingUploader.Instance;
+            uploader.Refresh();
+            RecordingUpload Entry(string name) => uploader.Recordings.FirstOrDefault(entry => entry.Name == name);
+            var start = Time.realtimeSinceStartup;
+            while ((Entry("untagged.webm")?.State != UploadState.NotUploadable || Entry("tagged.webm")?.State != UploadState.Rejected) &&
+                Time.realtimeSinceStartup - start < 60) yield return null;
+            var untagged = Entry("untagged.webm");
+            var tagged = Entry("tagged.webm");
+            Assert.That(untagged?.State, Is.EqualTo(UploadState.NotUploadable), string.Join(", ", uploader.Recordings.Select(value => value.Name + " " + value.State)));
+            Assert.That(untagged.Hash, Is.Empty, "An untagged file is not even hashed for upload.");
+            Assert.That(uploader.GetStatus(untagged.Path).State, Is.EqualTo(SharingState.NotUploadable));
+            Assert.That(tagged.State, Is.EqualTo(UploadState.Rejected));
+            Assert.That(tagged.Detail, Is.EqualTo("Recording key does not match (key_mismatch)"));
+            var status = uploader.GetStatus(tagged.Path);
+            Assert.That((status.State, status.Label, status.Detail), Is.EqualTo((SharingState.Rejected, "Rejected", tagged.Detail)));
+            Assert.That(service.Checked.ToArray(), Is.All.EqualTo(tagged.Hash));
+            Assert.That(service.Errors, Is.Empty);
             Directory.Delete(directory, true);
         }
     }

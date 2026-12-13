@@ -1,0 +1,22 @@
+{
+    "name": "NativeRuntimeRecorder.UI.Editor",
+    "rootNamespace": "NativeRuntimeRecorder.Editor",
+    "references": [
+        "NativeRuntimeRecorder",
+        "NativeRuntimeRecorder.UI",
+        "NativeRuntimeRecorder.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "!NRR_DISABLE_UI"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

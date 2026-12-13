@@ -70,7 +70,8 @@ namespace NativeRuntimeRecorder.Editor
             get => EditorPrefs.GetBool(AlwaysRefreshKey, true);
             set => EditorPrefs.SetBool(AlwaysRefreshKey, value);
         }
-        static string OutputDirectory => string.IsNullOrWhiteSpace(Options.OutputDirectory) ? ScreenRecorder.DefaultOutputDirectory() : Options.OutputDirectory;
+        /// <summary>Where Scene view recordings are saved: the options folder, or the same default folder as the game.</summary>
+        public static string OutputDirectory => string.IsNullOrWhiteSpace(Options.OutputDirectory) ? ScreenRecorder.DefaultOutputDirectory() : Options.OutputDirectory;
         static string FilePrefix => string.IsNullOrWhiteSpace(Options.FilePrefix) ? Application.productName : Options.FilePrefix;
 
         static SceneViewRecorder()

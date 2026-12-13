@@ -25,7 +25,9 @@ namespace NativeRuntimeRecorder
         AudioSource audioSource;
         AudioClip streamedAudio;
         WebMPlayback webm;
+        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V"), FitProperty = Shader.PropertyToID("_Fit");
         Texture2D y, u, v;
+        Vector4 fit;
         Material conversion;
         RenderTexture texture;
         UnityWebRequest download;
@@ -64,8 +66,12 @@ namespace NativeRuntimeRecorder
             }
         }
 
-        void Awake()
+        void Awake() => Initialize();
+
+        // Awake/Update/OnDestroy do not run in edit mode, so the Editor's video library drives a hidden player through these.
+        internal void Initialize()
         {
+            if (texture != null) return;
             texture = new RenderTexture(outputSize.x, outputSize.y, 0) { name = "Recording player" };
             texture.Create(); ClearTexture();
             conversion = new Material(Resources.Load<Shader>("NativeRuntimeRecorderVideo"));
@@ -199,7 +205,9 @@ namespace NativeRuntimeRecorder
             Pause(); CurrentTime = Mathf.Clamp01(position) * Math.Max(0, Duration - .05);
         }
 
-        void Update()
+        void Update() => Tick();
+
+        internal void Tick()
         {
             if (!opened || LastError != null) return;
             audioSource.volume = volume;
@@ -212,6 +220,8 @@ namespace NativeRuntimeRecorder
                 if (webm.Upload(y, u, v))
                 {
                     var previous = RenderTexture.active;
+                    // Set on every frame: a shader reload (an asset refresh in the Editor) resets the material.
+                    conversion.SetTexture(UProperty, u); conversion.SetTexture(VProperty, v); conversion.SetVector(FitProperty, fit);
                     Graphics.Blit(y, texture, conversion);
                     RenderTexture.active = previous;
                 }
@@ -244,11 +254,10 @@ namespace NativeRuntimeRecorder
         void PreparePlanes()
         {
             if (y != null && y.width == webm.Width && y.height == webm.Height) return;
-            Destroy(y); Destroy(u); Destroy(v);
+            Discard(y); Discard(u); Discard(v);
             y = Plane(webm.Width, webm.Height); u = Plane((webm.Width + 1) / 2, (webm.Height + 1) / 2); v = Plane(u.width, u.height);
-            conversion.SetTexture("_U", u); conversion.SetTexture("_V", v);
             var aspect = (float)webm.Width / webm.Height / ((float)texture.width / texture.height);
-            conversion.SetVector("_Fit", aspect > 1 ? new Vector4(1, 1 / aspect, 0, 0) : new Vector4(aspect, 1, 0, 0));
+            fit = aspect > 1 ? new Vector4(1, 1 / aspect, 0, 0) : new Vector4(aspect, 1, 0, 0);
         }
         static Texture2D Plane(int width, int height) => new(width, height, TextureFormat.R8, false, true) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
         void ReadAudio(float[] data) { var decoder = webm; if (decoder != null) decoder.ReadAudio(data); else Array.Clear(data, 0, data.Length); }
@@ -264,14 +273,23 @@ namespace NativeRuntimeRecorder
         }
 
         void OnDisable() { if (opened) Close(); }
-        void OnDestroy()
+        void OnDestroy() => Release();
+
+        internal void Release()
         {
+            if (texture == null) return;
             ++sourceRevision; opened = false;
             download?.Abort();
             webm?.Dispose(); webm = null;
-            if (temporaryFile != null) File.Delete(temporaryFile);
-            Destroy(streamedAudio); Destroy(y); Destroy(u); Destroy(v); Destroy(conversion);
-            texture.Release(); Destroy(texture);
+            if (temporaryFile != null) { File.Delete(temporaryFile); temporaryFile = null; }
+            Discard(streamedAudio); Discard(y); Discard(u); Discard(v); Discard(conversion);
+            texture.Release(); Discard(texture); texture = null;
+        }
+
+        static void Discard(UnityEngine.Object target)
+        {
+            if (target == null) return;
+            if (Application.isPlaying) Destroy(target); else DestroyImmediate(target);
         }
     }
 }

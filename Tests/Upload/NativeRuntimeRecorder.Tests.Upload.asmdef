@@ -4,6 +4,7 @@
     "references": [
         "NativeRuntimeRecorder",
         "NativeRuntimeRecorder.Upload",
+        "NativeRuntimeRecorder.Tests.Runtime",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

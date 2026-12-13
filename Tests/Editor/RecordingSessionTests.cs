@@ -57,15 +57,23 @@ namespace NativeRuntimeRecorder.Tests
             return pixels;
         }
 
+        LogGuard log;
+
+        [SetUp]
+        public void SetUp() => log = new LogGuard();
+
         [TearDown]
         public void TearDown()
         {
-            if (session == null) return;
-            // These tests reserve slots without submitting GPU requests.
-            foreach (var frame in session.Frames)
-                if (frame.State == 1) frame.State = 3;
-            session.Dispose();
-            session = null;
+            if (session != null)
+            {
+                // These tests reserve slots without submitting GPU requests.
+                foreach (var frame in session.Frames)
+                    if (frame.State == 1) frame.State = 3;
+                session.Dispose();
+                session = null;
+            }
+            log.AssertClean();
         }
 
         [Test]
@@ -445,7 +453,7 @@ namespace NativeRuntimeRecorder.Tests
                 WaitEncoded(i + 1);
             }
             session.StopTimestamp = 10000000L / captureRate;
-            Thread.MemoryBarrier(); session.Stopping = true;
+            Thread.MemoryBarrier(); session.Stopping = session.CaptureEnded = true;
             Assert.That(SpinWait.SpinUntil(() => session.Finished, 5000), Is.True);
             Assert.That(session.Error, Is.Null);
             Assert.That(session.EncodedMicroseconds, Is.EqualTo(500000L));
@@ -476,7 +484,7 @@ namespace NativeRuntimeRecorder.Tests
             for (var i = 320; i <= 560; ++i)
                 Assert.That(Math.Abs(pcm[i * 2] - pcm[(i - 1) * 2]), Is.LessThan(.008), "Five-millisecond join has no hard waveform discontinuity.");
             session.StopTimestamp = 9000000L;
-            Thread.MemoryBarrier(); session.Stopping = true;
+            Thread.MemoryBarrier(); session.Stopping = session.CaptureEnded = true;
             Assert.That(SpinWait.SpinUntil(() => session.Finished, 5000), Is.True);
             Assert.That(session.Error, Is.Null);
             Assert.That(session.EncodedMicroseconds, Is.EqualTo(133334L));

@@ -2,6 +2,10 @@ using UnityEngine;
 
 namespace NativeRuntimeRecorder
 {
+    /// <summary>Modifier keys a hotkey needs. A hotkey fires only when exactly these modifiers are held.</summary>
+    [System.Flags]
+    public enum HotkeyModifiers { None = 0, Control = 1, Shift = 2, Alt = 4, Command = 8 }
+
     // The recorder's only input: hotkeys and the pointer for the cursor overlay. Uses Rewired when NRR_REWIRED (or REWIRED)
     // is defined and Rewired is ready, then the Input System package, then the legacy Input Manager.
     static class RecorderInput
@@ -35,6 +39,33 @@ namespace NativeRuntimeRecorder
             return false;
 #endif
         }
+
+        internal static bool HotkeyDown(KeyCode key, HotkeyModifiers modifiers) => KeyDown(key) && HeldModifiers() == modifiers;
+
+        static HotkeyModifiers HeldModifiers()
+        {
+#if NRR_REWIRED || REWIRED
+            if (Rewired.ReInput.isReady)
+            {
+                var keys = Rewired.ReInput.controllers.Keyboard;
+                return Modifiers(keys.GetKey(KeyCode.LeftControl) || keys.GetKey(KeyCode.RightControl), keys.GetKey(KeyCode.LeftShift) || keys.GetKey(KeyCode.RightShift),
+                    keys.GetKey(KeyCode.LeftAlt) || keys.GetKey(KeyCode.RightAlt), keys.GetKey(KeyCode.LeftCommand) || keys.GetKey(KeyCode.RightCommand));
+            }
+#endif
+#if NRR_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            return keyboard == null ? HotkeyModifiers.None : Modifiers(keyboard.ctrlKey.isPressed, keyboard.shiftKey.isPressed, keyboard.altKey.isPressed,
+                keyboard.leftMetaKey.isPressed || keyboard.rightMetaKey.isPressed);
+#elif ENABLE_LEGACY_INPUT_MANAGER
+            return Modifiers(Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl), Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift),
+                Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt), Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand));
+#else
+            return HotkeyModifiers.None;
+#endif
+        }
+
+        static HotkeyModifiers Modifiers(bool control, bool shift, bool alt, bool command) =>
+            (control ? HotkeyModifiers.Control : 0) | (shift ? HotkeyModifiers.Shift : 0) | (alt ? HotkeyModifiers.Alt : 0) | (command ? HotkeyModifiers.Command : 0);
 
         // Pointer position in screen pixels (bottom-left origin), or null without a mouse.
         internal static Vector2? PointerPosition()

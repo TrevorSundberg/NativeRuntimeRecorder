@@ -12,6 +12,14 @@ namespace NativeRuntimeRecorder.Tests
     // Records a real Scene view, so it covers whichever render pipeline the project uses.
     public sealed class SceneViewRecorderTests
     {
+        LogGuard log;
+
+        [SetUp]
+        public void SetUp() => log = new LogGuard();
+
+        [TearDown]
+        public void TearDown() => log.AssertClean();
+
         [UnityTest, Timeout(60000)]
         public IEnumerator RecordsTheSceneViewWithTheActivePipeline()
         {

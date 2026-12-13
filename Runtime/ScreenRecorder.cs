@@ -72,8 +72,9 @@ namespace NativeRuntimeRecorder
 
         /// <summary>Recording time and saved/failed messages for an on-screen indicator.</summary>
         public RecordingStatus Status { get; } = new();
-        /// <summary>Shows <see cref="Status"/> after each capture; replace it to use your own UI, or set null to hide it.</summary>
-        public IRecordingIndicator Indicator { get; set; } = new ScreenIndicator();
+        /// <summary>Draws <see cref="Status"/> after each capture, so it never appears in the video. Null (the default) draws nothing;
+        /// ScreenRecorderComponent installs the default ScreenIndicator from the UI assembly, or set your own.</summary>
+        public IRecordingIndicator Indicator { get; set; }
 
         /// <summary>
         /// Keeps encoding a rolling history of <see cref="RecentSeconds"/> so <see cref="SaveRecent()"/> can save
@@ -251,8 +252,9 @@ namespace NativeRuntimeRecorder
             encoding.Validate();
             capture = new RecordingCapture(Width, Height, FrameRate);
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
+            bufferTags = new List<KeyValuePair<string, string>>(Tags).ToArray();
             session = new RecordingSession(Path.Combine(scratch, $"buffer-{Guid.NewGuid():N}"), scratch, Width, Height, FrameRate, kbps, EncoderThreads,
-                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, new List<KeyValuePair<string, string>>(Tags).ToArray(), MinimumFrameRate, encoding);
+                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, bufferTags, MinimumFrameRate, encoding);
             RestorePacing();
             ApplyPacing();
             // Search again so the listener's tap feeds this buffer.
@@ -388,7 +390,11 @@ namespace NativeRuntimeRecorder
             while (true)
             {
                 yield return EndOfFrame;
-                if (session != null) capture.Capture(session, cursor: cursor, pointer: Pointer());
+                var pointer = Pointer();
+                if (session != null) capture.Capture(session, cursor: cursor, pointer: pointer);
+                // A recording stopped before its first frame keeps capturing until it has one.
+                foreach (var (stopped, stoppedCapture) in finalizing)
+                    if (!stopped.CaptureEnded) stoppedCapture.Capture(stopped, cursor: cursor, pointer: pointer);
                 using var scope = IndicatorMarker.Auto();
                 Status.Update(session, Time.realtimeSinceStartupAsDouble);
                 Indicator?.Present(Status);
@@ -406,6 +412,27 @@ namespace NativeRuntimeRecorder
 
         (int, int) lastScreen;
         double screenChangedAt;
+        KeyValuePair<string, string>[] bufferTags;
+
+        /// <summary>
+        /// Makes changed <see cref="Tags"/> apply now: an idle rolling buffer restarts with them (its history is dropped). A manual
+        /// recording in progress keeps the tags it started with.
+        /// </summary>
+        public void ApplyTags()
+        {
+            if (session == null || session.ManualRecording || session.Stopping || session.Finished || SameTags()) return;
+            session.Stop();
+            finalizing.Add((session, capture));
+            session = null; capture = null;
+        }
+
+        bool SameTags()
+        {
+            if (bufferTags.Length != Tags.Count) return false;
+            foreach (var tag in bufferTags)
+                if (!Tags.TryGetValue(tag.Key, out var value) || value != tag.Value) return false;
+            return true;
+        }
 
         void ReleaseSession()
         {

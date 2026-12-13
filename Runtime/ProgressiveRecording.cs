@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Threading;
 
 namespace NativeRuntimeRecorder
@@ -16,7 +17,14 @@ namespace NativeRuntimeRecorder
         internal volatile bool Completed;
         internal volatile string Error;
 
-        internal ProgressiveRecording(string path) => Path = path;
+        /// <summary>The metadata tags written into the file.</summary>
+        public IReadOnlyList<KeyValuePair<string, string>> Tags { get; }
+
+        internal ProgressiveRecording(string path, IReadOnlyList<KeyValuePair<string, string>> tags)
+        {
+            Path = path;
+            Tags = tags;
+        }
 
         /// <summary>Bytes of <see cref="PartialPath"/> that are final. Any thread.</summary>
         public long Sealed => Interlocked.Read(ref SealedBytes);

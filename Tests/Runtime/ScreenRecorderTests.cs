@@ -12,12 +12,17 @@ namespace NativeRuntimeRecorder.Tests
     public sealed class ScreenRecorderTests
     {
         GameObject scene;
+        LogGuard log;
+
+        [SetUp]
+        public void SetUp() => log = new LogGuard();
 
         [TearDown]
         public void TearDown()
         {
             Object.Destroy(scene);
             if (ScreenRecorder.Existing != null) Object.Destroy(ScreenRecorder.Existing.gameObject);
+            log.AssertClean();
         }
 
         [UnityTest, Timeout(60000)]
@@ -185,6 +190,41 @@ namespace NativeRuntimeRecorder.Tests
             }
         }
 
+        // Stopping before the first frame is encoded (a quick double press) still saves a playable file, with no warning.
+        [UnityTest, Timeout(60000)]
+        public IEnumerator RecordingStoppedImmediatelyIsStillPlayable()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            scene = new GameObject("Recording fixture", typeof(Camera), typeof(AudioListener));
+            var recorder = ScreenRecorder.Instance;
+            var saved = new List<string>();
+            string failed = null;
+            recorder.Saved += saved.Add;
+            recorder.Failed += message => failed = message;
+            var paths = new[] { TestPath("instant"), TestPath("again") };
+            foreach (var path in paths)
+            {
+                Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
+                recorder.StopRecording();
+                Assert.That(recorder.IsRecording, Is.False);
+            }
+            var start = Time.realtimeSinceStartup;
+            while (recorder.IsBusy && Time.realtimeSinceStartup - start < 30) yield return null;
+            Assert.That(failed, Is.Null);
+            Assert.That(saved, Is.EquivalentTo(new[] { Path.GetFullPath(paths[0]), Path.GetFullPath(paths[1]) }));
+            foreach (var path in saved)
+            {
+                using (var playback = new WebMPlayback(path))
+                {
+                    while (!playback.Ready && playback.Error == null && Time.realtimeSinceStartup - start < 40) yield return null;
+                    Assert.That(playback.Error, Is.Null);
+                    Assert.That(playback.Ready, Is.True);
+                    Assert.That(playback.HasAudio, Is.True);
+                }
+                File.Delete(path);
+            }
+        }
+
         [UnityTest, Timeout(60000)]
         public IEnumerator AlwaysRecordingSavesRecentHistoryWithoutStopping()
         {
@@ -199,11 +239,18 @@ namespace NativeRuntimeRecorder.Tests
             while (Time.realtimeSinceStartup - start < 1.5f) yield return null;
             Assert.That(recorder.IsBuffering, Is.True);
             Assert.That(recorder.IsRecording, Is.False);
+            // Tags set after the buffer started (an uploader configured late) must still reach saved recordings.
+            recorder.Tags["RECORDING_APP"] = "late-app";
+            recorder.ApplyTags();
+            start = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - start < 1.5f) yield return null;
+            Assert.That(recorder.IsBuffering, Is.True);
             var path = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", $"recent-{System.Guid.NewGuid():N}.webm");
             Assert.That(recorder.SaveRecentTo(path), Is.True);
             while (saved == null && failed == null && Time.realtimeSinceStartup - start < 30) yield return null;
             Assert.That(failed, Is.Null);
             Assert.That(new FileInfo(saved).Length, Is.GreaterThan(1000));
+            Assert.That(Encoding.ASCII.GetString(File.ReadAllBytes(saved)), Does.Contain("late-app"));
             Assert.That(recorder.IsBuffering, Is.True, "Saving recent history keeps the buffer running.");
             recorder.AlwaysRecording = false;
             while (recorder.IsBusy && Time.realtimeSinceStartup - start < 30) yield return null;

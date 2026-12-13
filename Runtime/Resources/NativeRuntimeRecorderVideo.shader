@@ -1,5 +1,5 @@
 Shader "Hidden/NativeRuntimeRecorder/Video" {
-    Properties { _MainTex("Y", 2D) = "black" {} _U("U", 2D) = "gray" {} _V("V", 2D) = "gray" {} }
+    Properties { _MainTex("Y", 2D) = "black" {} _U("U", 2D) = "gray" {} _V("V", 2D) = "gray" {} _Fit("Fit", Vector) = (1, 1, 0, 0) }
     SubShader {
         Pass {
             ZTest Always Cull Off ZWrite Off

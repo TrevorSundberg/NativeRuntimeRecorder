@@ -77,7 +77,11 @@ namespace NativeRuntimeRecorder
         internal readonly string Path;
         internal readonly double StartDspTime;
         internal readonly int SampleRate;
-        internal volatile bool Ready, Stopping, Finished;
+        // Stopping: a stop was requested, so nothing new starts. CaptureEnded: capture and encoding have ended. A session
+        // stopped before its first frame keeps capturing until it has one, so every recording is a playable file.
+        internal volatile bool Ready, Stopping, CaptureEnded, Finished;
+        const long MaximumStopWaitMicroseconds = 2000000;
+        int audioPackets;
         internal string Error;
         internal int CapturedFrames, EncodedFrames, DroppedFrames, SkippedFrames, AudioOverruns, ReadbackErrors;
         internal int AudioClockCorrections;
@@ -167,7 +171,7 @@ namespace NativeRuntimeRecorder
         {
             if (!Rolling || ManualRecording || Stopping || Finished || Volatile.Read(ref PendingExports) >= 3) return null;
             ManualRecording = true;
-            var recording = new ProgressiveRecording(path);
+            var recording = new ProgressiveRecording(path, tags);
             commands.Enqueue(new Command(0, path, recording));
             return recording;
         }
@@ -200,8 +204,10 @@ namespace NativeRuntimeRecorder
 
         void ProcessCommands(IntPtr encoder)
         {
-            while (commands.TryDequeue(out var command))
+            // Ending or saving needs a keyframe and its audio in the buffer; a new buffer has them within a frame or two.
+            while (commands.TryPeek(out var command) && (command.Kind == 0 || EncodedFrames > 0 && audioPackets > 0))
             {
+                commands.TryDequeue(out command);
                 if (command.Kind == 0)
                 {
                     manualPath = command.Path;
@@ -278,7 +284,7 @@ namespace NativeRuntimeRecorder
         // rates into the session's fixed-rate ring without allocating on the audio thread.
         internal void PushAudioAt(float[] data, int channels, double dspTime, int inputRate, double elapsed)
         {
-            if (Stopping || Finished) return;
+            if (CaptureEnded || Finished) return;
             var inputCount = data.Length / channels;
             var duration = inputCount / (double)inputRate;
             var time = dspTime - StartDspTime + audioClockOffset;
@@ -350,7 +356,7 @@ namespace NativeRuntimeRecorder
             var end = outputEnd * 48000 / 1000000;
             var start = audioTimelineSamples;
             var sourceEnd = sourceStart + (end - start) * 1000000 / 48000;
-            while (!Stopping && AudioReadyUntil(sourceEnd, Elapsed) < sourceEnd) Thread.Sleep(1);
+            while (!CaptureEnded && AudioReadyUntil(sourceEnd, Elapsed) < sourceEnd) Thread.Sleep(1);
             for (; audioTimelineSamples < end; ++audioTimelineSamples)
             {
                 var source = sourceStart * (double)SampleRate / 1000000
@@ -389,6 +395,7 @@ namespace NativeRuntimeRecorder
                 if (++opusSamples == 960)
                 {
                     Check(nrr_audio(encoder, opus), encoder);
+                    ++audioPackets;
                     opusSamples = 0;
                 }
             }
@@ -436,7 +443,8 @@ namespace NativeRuntimeRecorder
                     ProcessCommands(encoder);
                     if (consumed == Volatile.Read(ref submitted))
                     {
-                        if (Stopping) break;
+                        if (Stopping && !CaptureEnded && (EncodedFrames > 0 || Elapsed * 1000000 - StopTimestamp >= MaximumStopWaitMicroseconds)) CaptureEnded = true;
+                        if (CaptureEnded) break;
                         Thread.Sleep(1);
                         continue;
                     }
@@ -453,6 +461,7 @@ namespace NativeRuntimeRecorder
                         EncodeMilliseconds += elapsed;
                         MaxEncodeMilliseconds = Math.Max(MaxEncodeMilliseconds, elapsed);
                         Interlocked.Increment(ref EncodedFrames);
+                        if (Stopping) CaptureEnded = true;
                         Interlocked.Exchange(ref EncodedMicroseconds, videoTimestamp + Math.Min(MaximumFrameMicroseconds, 1000000 / fps));
                         Interlocked.Exchange(ref BufferedBytes, (long)nrr_buffer_bytes(encoder));
                         if (manualPath != null && EncodedMicroseconds >= nextExportUpdate) UpdateManual(encoder, false);
@@ -461,6 +470,7 @@ namespace NativeRuntimeRecorder
                     ++consumed;
                 }
                 if (EncodedFrames == 0 && !Rolling) throw new IOException("No GPU frames were captured; the partial recording was preserved.");
+                if (EncodedFrames == 0 && manualPath != null) throw new IOException("No frames were captured before the recording stopped.");
                 nrr_end_video(encoder);
                 var end = videoTimestamp + Math.Min(MaximumFrameMicroseconds,
                     Math.Max(1000000 / fps, StopTimestamp - sourceVideoTimestamp));
@@ -469,8 +479,11 @@ namespace NativeRuntimeRecorder
                 {
                     Array.Clear(opus, opusSamples * 2, opus.Length - opusSamples * 2);
                     Check(nrr_audio(encoder, opus), encoder);
+                    ++audioPackets;
                 }
                 Interlocked.Exchange(ref EncodedMicroseconds, end);
+                // An end or save requested while the buffer was still empty runs now that it has content.
+                ProcessCommands(encoder);
                 if (Rolling && manualPath != null)
                 {
                     FinishManual(encoder);
@@ -503,6 +516,9 @@ namespace NativeRuntimeRecorder
             if (Stopping) return;
             StopTimestamp = (long)(Elapsed * 1000000);
             Stopping = true;
+            // Otherwise the encoder ends capture once the first frame is encoded (or after a short wait).
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref EncodedFrames) > 0) CaptureEnded = true;
         }
 
         internal bool ReadbacksComplete
@@ -513,6 +529,7 @@ namespace NativeRuntimeRecorder
         public void Dispose()
         {
             Stop();
+            CaptureEnded = true;
             // Only teardown uses a wait. A normal stop drains asynchronously while gameplay continues.
             foreach (var frame in Frames)
                 if (Volatile.Read(ref frame.State) == 1) frame.Request.WaitForCompletion();

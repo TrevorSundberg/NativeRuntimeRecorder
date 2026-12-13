@@ -19,12 +19,17 @@ namespace NativeRuntimeRecorder.Upload
         public string AppId = "";
         [Tooltip("Wait for the game to call RecordingUploader.SetConsent before uploading anything.")]
         public bool RequireConsent = true;
+        [Tooltip("The question the video library asks before uploading anything.")]
+        [TextArea(2, 4)] public string ConsentMessage = RecordingUploader.DefaultConsentMessage;
 
         public bool Configured => !string.IsNullOrWhiteSpace(Endpoint) && !string.IsNullOrWhiteSpace(ApiKey);
 
         void OnEnable()
         {
-            if (Configured) RecordingUploader.Instance.Configure(Endpoint, ApiKey, AppId, RequireConsent);
+            if (!Configured) return;
+            var uploader = RecordingUploader.Instance;
+            uploader.ConsentMessage = string.IsNullOrWhiteSpace(ConsentMessage) ? RecordingUploader.DefaultConsentMessage : ConsentMessage;
+            uploader.Configure(Endpoint, ApiKey, AppId, RequireConsent);
         }
     }
 }
