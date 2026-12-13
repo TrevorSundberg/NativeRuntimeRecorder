@@ -153,7 +153,7 @@ struct Recorder {
   }
 };
 
-API int nrr_version() { return 3; }
+API int nrr_version() { return 4; }
 
 // Compression settings, mirrored by the managed NativeSettings struct.
 struct EncoderSettings {
@@ -173,7 +173,7 @@ API Recorder *nrr_create(const char *path, const char *temp_directory, int width
   r->width = width;
   r->height = height;
   const auto &s = *settings;
-  if (width < 16 || height < 16 || width % 2 || height % 2 || fps < 1 || kbps < 1 || threads < 1 ||
+  if (width < 16 || height < 16 || width > 16384 || height > 16384 || fps < 1 || kbps < 1 || threads < 1 ||
       s.rate_control < 0 || s.rate_control > 2 || s.quality < 0 || s.quality > 63 || s.min_quantizer < 0 ||
       s.max_quantizer > 63 || s.min_quantizer > s.max_quantizer || s.speed < 5 || s.speed > 9 || s.keyframe_ms < 100 ||
       s.audio_kbps < 6 || s.audio_kbps > 510 || s.audio_complexity < 0 || s.audio_complexity > 10)
@@ -231,7 +231,9 @@ API const char *nrr_error(Recorder *r) { return r->error.c_str(); }
 
 API int nrr_video(Recorder *r, unsigned char *i420, int64_t microseconds, int duration_us) {
   vpx_image_t image;
-  vpx_img_wrap(&image, VPX_IMG_FMT_I420, r->width, r->height, 1, i420);
+  // Frames arrive padded to whole conversion tiles (width to 8, height to 2); only the real size is encoded.
+  vpx_img_wrap(&image, VPX_IMG_FMT_I420, (r->width + 7) & ~7, (r->height + 1) & ~1, 1, i420);
+  vpx_img_set_rect(&image, 0, 0, r->width, r->height);
   if (vpx_codec_encode(&r->video, &image, microseconds, duration_us, r->force_keyframe ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME) != VPX_CODEC_OK)
     return r->Fail(vpx_codec_error(&r->video));
   r->force_keyframe = false;
