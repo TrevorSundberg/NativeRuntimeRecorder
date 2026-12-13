@@ -280,6 +280,31 @@ await test("seeking while playing shows the new frame, never the one before the 
   assert(state.time > 2.2 && state.canvas === "block", JSON.stringify(state));
 });
 
+await test("two local files: a recording and its depth video picked from disk play in 3D, in step", async () => {
+  // The page pairs the picked files by name (Name.depth.webm is the depth) and plays them from object URLs.
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input type="file" multiple accept=".webm">';
+    window.picked = new Promise(done => document.querySelector("input").addEventListener("change", event => {
+      const files = [...event.target.files], depth = files.find(file => /\.depth\.webm$/i.test(file.name)), video = files.find(file => file !== depth);
+      done({ video: URL.createObjectURL(video), depth: URL.createObjectURL(depth) });
+    }, { once: true }));
+  });
+  await page.locator("input").setInputFiles([join(root, "test/fixtures/clip.depth.webm"), join(root, "test/fixtures/clip.webm")]);
+  const urls = await page.evaluate(() => picked);
+  assert(urls.video.startsWith("blob:") && urls.depth.startsWith("blob:"), JSON.stringify(urls));
+  await mount(`<depth-video depth-src="${urls.depth}" max-angle="10" smoothing="0"><video muted playsinline preload="auto" src="${urls.video}"></video></depth-video>`);
+  for (const time of [0.5, 2.2]) {
+    await page.evaluate(() => { player.tiltTarget = [0, 0]; });
+    await seek(time);
+    const [flatX] = square(await capture(), ...band);
+    await page.evaluate(() => { player.tiltTarget = [1, 0]; });
+    await frames(4);
+    const [x, run] = square(await capture(), ...band, Math.max(0, flatX - 40), Math.min(640, flatX + 120));
+    assert(x - flatX <= -6 && x - flatX >= -12 && run >= 74, `local files at ${time}: square ${flatX} -> ${x}, ${run} columns`);
+    console.log(`  # local files ${time}s: square ${flatX} -> ${x}, ${run} columns`);
+  }
+});
+
 await test("profile: 1080p, turned and playing", async () => {
   await mount(`<depth-video id="big" depth-src="fixtures/clip1080.depth.webm" smoothing="0"><video muted loop src="fixtures/clip1080.webm"></video></depth-video>`);
   const result = await page.evaluate(async () => {
