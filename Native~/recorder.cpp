@@ -1,0 +1,376 @@
+#include "mkvmuxer/mkvmuxer.h"
+#include "mkvmuxer/mkvwriter.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <memory>
+#include <opus/opus.h>
+#include <string>
+#include <vector>
+#include "packet-buffer.h"
+#include <vpx/vp8cx.h>
+#include <vpx/vpx_encoder.h>
+#ifdef _WIN32
+#include <share.h>
+#endif
+
+#ifdef _WIN32
+#define API extern "C" __declspec(dllexport)
+#else
+#define API extern "C" __attribute__((visibility("default")))
+#endif
+
+// UTF-8 paths and 64-bit offsets also on MinGW/Windows. Upstream sources remain unmodified.
+class FileWriter : public mkvmuxer::IMkvWriter {
+  FILE *file = nullptr;
+
+public:
+  ~FileWriter() override {
+    if (file)
+      fclose(file);
+  }
+  bool Open(const char *path) {
+#ifdef _WIN32
+    const auto wide = Widen(path);
+    file = wide.empty() ? nullptr : _wfsopen(wide.c_str(), L"wb", _SH_DENYWR);
+#else
+    file = fopen(path, "wb");
+#endif
+    return file != nullptr;
+  }
+  bool Close() {
+    FILE *value = file;
+    file = nullptr;
+    return fclose(value) == 0;
+  }
+  mkvmuxer::int32 Write(const void *bytes, mkvmuxer::uint32 size) override {
+    return fwrite(bytes, 1, size, file) == size ? 0 : -1;
+  }
+  mkvmuxer::int64 Position() const override {
+#ifdef _WIN32
+    return _ftelli64(file);
+#else
+    return ftello(file);
+#endif
+  }
+  mkvmuxer::int32 Position(mkvmuxer::int64 offset) override {
+#ifdef _WIN32
+    return _fseeki64(file, offset, SEEK_SET);
+#else
+    return fseeko(file, offset, SEEK_SET);
+#endif
+  }
+  bool Seekable() const override { return true; }
+  void ElementStartNotify(mkvmuxer::uint64, mkvmuxer::int64) override {}
+};
+
+// The same muxer packages saved snapshots and a growing manual recording.
+struct RecordingExport {
+  FileWriter writer;
+  mkvmuxer::Segment segment;
+  uint64_t start = 0, audio_start = 0, next_video = 0, next_audio = 0;
+  bool initialized = false;
+  std::string path;
+  bool Init(const RecordingSnapshot &s, const char *output);
+  bool Append(const RecordingSnapshot &s);
+  bool Finish(uint64_t end) {
+    segment.set_duration(static_cast<double>(end - start) / 1000000);
+    return segment.Finalize() && writer.Close();
+  }
+};
+
+// One owner thread for codecs, muxer and file IO. No Unity calls or global sessions.
+struct Packet {
+  std::vector<uint8_t> bytes;
+  uint64_t time;
+  bool key;
+};
+
+struct Recorder {
+  FileWriter writer;
+  std::string path, temp_directory;
+  std::deque<std::shared_ptr<PacketChunk>> chunks;
+  uint64_t retain_from = 0, window = 120000000000ULL;
+  int fps, preskip = 0;
+  bool force_keyframe = false;
+  vpx_codec_ctx_t video{};
+  bool video_initialized = false;
+  OpusEncoder *audio = nullptr;
+  uint64_t video_track = 0, audio_track = 0;
+  uint64_t video_watermark = 0, audio_watermark = 0, audio_samples = 0;
+  int width, height;
+  std::deque<Packet> video_packets, audio_packets;
+  std::string error;
+  std::unique_ptr<RecordingExport> exporting;
+  uint64_t export_from = 0;
+  std::array<unsigned char, 4000> opus_packet{};
+
+  ~Recorder() {
+    if (audio)
+      opus_encoder_destroy(audio);
+    if (video_initialized)
+      vpx_codec_destroy(&video);
+  }
+  bool Fail(const char *message) {
+    error = message;
+    return false;
+  }
+  bool Flush(bool all = false) {
+    const uint64_t limit = all ? UINT64_MAX : std::min(video_watermark, audio_watermark);
+    while (!video_packets.empty() || !audio_packets.empty()) {
+      const bool use_video = audio_packets.empty() || (!video_packets.empty() && video_packets.front().time <= audio_packets.front().time);
+      auto &queue = use_video ? video_packets : audio_packets;
+      auto &packet = queue.front();
+      if (packet.time > limit)
+        break;
+      if (chunks.empty() || (use_video && packet.key && packet.time > chunks.back()->start))
+        chunks.push_back(std::make_shared<PacketChunk>(packet.time, temp_directory));
+      if (!chunks.back()->Append(packet.bytes.data(), static_cast<uint32_t>(packet.bytes.size()), packet.time, use_video, packet.key))
+        return Fail("Recording buffer write failed (check disk space and temporary directory permissions).");
+      queue.pop_front();
+      const uint64_t recent = video_watermark != UINT64_MAX && video_watermark > window ? video_watermark - window : 0;
+      const uint64_t keep = std::min(recent, retain_from);
+      // Keep one preceding keyframe chunk for decoder/audio preroll.
+      while (chunks.size() > 2 && chunks[2]->start < keep) chunks.pop_front();
+    }
+    return true;
+  }
+};
+
+API int nrr_version() { return 1; }
+
+API Recorder *nrr_create(const char *path, const char *temp_directory, int width, int height, int fps, int kbps, int threads) {
+  auto r = std::make_unique<Recorder>();
+  r->width = width;
+  r->height = height;
+  if (width < 16 || height < 16 || width % 2 || height % 2 || fps < 1 || kbps < 1 || threads < 1)
+    return nullptr;
+  r->path = path;
+  r->temp_directory = temp_directory;
+  r->fps = fps;
+  if (!r->writer.Open(path)) return nullptr;
+  int status;
+  r->audio = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &status);
+  if (status != OPUS_OK) return nullptr;
+  opus_encoder_ctl(r->audio, OPUS_SET_BITRATE(128000));
+  opus_encoder_ctl(r->audio, OPUS_SET_COMPLEXITY(3));
+  opus_encoder_ctl(r->audio, OPUS_GET_LOOKAHEAD(&r->preskip));
+  vpx_codec_enc_cfg_t cfg;
+  if (vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0) != VPX_CODEC_OK)
+    return nullptr;
+  cfg.g_w = width;
+  cfg.g_h = height;
+  cfg.g_threads = threads;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 1000000;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_end_usage = VPX_CBR;
+  cfg.rc_target_bitrate = kbps;
+  cfg.rc_min_quantizer = 4;
+  cfg.rc_max_quantizer = 63;
+  cfg.rc_undershoot_pct = 5;
+  cfg.rc_overshoot_pct = 5;
+  cfg.rc_buf_initial_sz = 250;
+  cfg.rc_buf_optimal_sz = 250;
+  cfg.rc_buf_sz = 500;
+  cfg.rc_dropframe_thresh = 0;
+  cfg.kf_max_dist = fps * 2;
+  if (vpx_codec_enc_init(&r->video, vpx_codec_vp9_cx(), &cfg, 0) != VPX_CODEC_OK)
+    return nullptr;
+  r->video_initialized = true;
+  if (vpx_codec_control(&r->video, VP8E_SET_CPUUSED, 9) != VPX_CODEC_OK)
+    return nullptr;
+  if (vpx_codec_control(&r->video, VP9E_SET_ROW_MT, 1) != VPX_CODEC_OK)
+    return nullptr;
+  if (vpx_codec_control(&r->video, VP9E_SET_TILE_COLUMNS, 1) != VPX_CODEC_OK)
+    return nullptr;
+  if (vpx_codec_control(&r->video, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709) != VPX_CODEC_OK)
+    return nullptr;
+  return r.release();
+}
+
+API const char *nrr_error(Recorder *r) { return r->error.c_str(); }
+
+API int nrr_video(Recorder *r, unsigned char *i420, int64_t microseconds, int duration_us) {
+  vpx_image_t image;
+  vpx_img_wrap(&image, VPX_IMG_FMT_I420, r->width, r->height, 1, i420);
+  if (vpx_codec_encode(&r->video, &image, microseconds, duration_us, r->force_keyframe ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME) != VPX_CODEC_OK)
+    return r->Fail(vpx_codec_error(&r->video));
+  r->force_keyframe = false;
+  vpx_codec_iter_t iter = nullptr;
+  while (const vpx_codec_cx_pkt_t *pkt = vpx_codec_get_cx_data(&r->video, &iter)) {
+    if (pkt->kind != VPX_CODEC_CX_FRAME_PKT)
+      continue;
+    auto *bytes = static_cast<uint8_t *>(pkt->data.frame.buf);
+    r->video_packets.push_back({std::vector<uint8_t>(bytes, bytes + pkt->data.frame.sz), static_cast<uint64_t>(pkt->data.frame.pts) * 1000, (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0});
+  }
+  r->video_watermark = static_cast<uint64_t>(microseconds) * 1000;
+  return r->Flush();
+}
+
+// Exactly 20ms stereo PCM at 48kHz. The managed worker resamples and fills missing audio with silence.
+API int nrr_audio(Recorder *r, const float *stereo) {
+  int size = opus_encode_float(r->audio, stereo, 960, r->opus_packet.data(), r->opus_packet.size());
+  if (size < 0)
+    return r->Fail(opus_strerror(size));
+  if (opus_packet_get_nb_samples(r->opus_packet.data(), size, 48000) != 960)
+    return r->Fail("Opus encoder returned an invalid packet duration.");
+  const uint64_t time = r->audio_samples * 1000000000 / 48000;
+  r->audio_packets.push_back({std::vector<uint8_t>(r->opus_packet.begin(), r->opus_packet.begin() + size), time, true});
+  r->audio_samples += 960;
+  r->audio_watermark = time;
+  return r->Flush();
+}
+
+// All recorder calls are on its codec worker. A snapshot is independently owned
+// and can be muxed on the export worker, even after the recorder is destroyed.
+API void nrr_retain(Recorder *r, uint64_t from_us, int seconds) {
+  if (from_us != UINT64_MAX && r->retain_from == UINT64_MAX) r->force_keyframe = true;
+  r->retain_from = from_us == UINT64_MAX ? UINT64_MAX : from_us * 1000;
+  r->window = static_cast<uint64_t>(seconds) * 1000000000;
+}
+
+API uint64_t nrr_buffer_bytes(Recorder *r) {
+  uint64_t total = 0;
+  for (const auto &chunk : r->chunks) total += chunk->length;
+  return total;
+}
+
+API RecordingSnapshot *nrr_snapshot(Recorder *r, uint64_t from_us, uint64_t end_us) {
+  auto snap = std::make_unique<RecordingSnapshot>();
+  snap->width = r->width; snap->height = r->height; snap->fps = r->fps; snap->preskip = r->preskip;
+  snap->end = std::min(end_us * 1000, r->audio_samples * 1000000000 / 48000);
+  bool found = false;
+  // Start on the closest preceding keyframe, never on a dependent VP9 frame.
+  for (const auto &chunk : r->chunks)
+    for (const auto &p : chunk->packets)
+      if (p.video && p.key && p.time < snap->end && (!found || p.time <= from_us * 1000)) {
+        snap->start = p.time; found = true;
+      }
+  if (!found) { r->Fail("No encoded frames are ready to save."); return nullptr; }
+  snap->audio_start = snap->start > 80000000 ? (snap->start - 80000000) / 20000000 * 20000000 : 0;
+  for (const auto &chunk : r->chunks) {
+    SnapshotChunk saved{chunk, {}};
+    for (const auto &p : chunk->packets)
+      if (p.time >= (p.video ? snap->start : snap->audio_start) && p.time < snap->end) saved.packets.push_back(p);
+    if (!saved.packets.empty()) snap->chunks.push_back(std::move(saved));
+  }
+  return snap.release();
+}
+
+API const char *nrr_snapshot_error(RecordingSnapshot *s) { return s->error.c_str(); }
+API void nrr_snapshot_destroy(RecordingSnapshot *s) { delete s; }
+
+bool RecordingExport::Init(const RecordingSnapshot &s, const char *output) {
+  start = s.start; audio_start = s.audio_start;
+  if (!writer.Open(output) || !segment.Init(&writer)) return false;
+  segment.set_mode(mkvmuxer::Segment::kFile);
+  segment.OutputCues(true);
+  segment.GetSegmentInfo()->set_timecode_scale(1000000);
+  segment.set_max_cluster_duration(2000000000ULL);
+  segment.GetSegmentInfo()->set_writing_app("NativeRuntimeRecorder");
+  const auto video_track = segment.AddVideoTrack(s.width, s.height, 1);
+  auto *vt = static_cast<mkvmuxer::VideoTrack *>(segment.GetTrackByNumber(video_track));
+  vt->set_codec_id("V_VP9"); vt->set_frame_rate(s.fps);
+  mkvmuxer::Colour colour;
+  colour.set_matrix_coefficients(1); colour.set_transfer_characteristics(1); colour.set_primaries(1); colour.set_range(1);
+  vt->SetColour(colour);
+  const auto audio_track = segment.AddAudioTrack(48000, 2, 2);
+  auto *at = static_cast<mkvmuxer::AudioTrack *>(segment.GetTrackByNumber(audio_track));
+  at->set_codec_id("A_OPUS");
+  // Decode 80 ms of earlier Opus packets silently so cuts preserve decoder state.
+  // CodecDelay subtracts this same offset from audio block presentation timestamps.
+  const int preskip = s.preskip + static_cast<int>((s.start - s.audio_start) * 48000 / 1000000000);
+  unsigned char head[19] = {'O','p','u','s','H','e','a','d',1,2,0,0,0x80,0xbb,0,0,0,0,0};
+  head[10] = preskip & 255; head[11] = preskip >> 8;
+  at->SetCodecPrivate(head, sizeof(head));
+  at->set_codec_delay(static_cast<uint64_t>(preskip) * 1000000000 / 48000);
+  at->set_seek_pre_roll(80000000);
+  initialized = true;
+  return true;
+}
+
+bool RecordingExport::Append(const RecordingSnapshot &s) {
+  struct Entry { std::shared_ptr<PacketChunk> chunk; StoredPacket packet; uint64_t time; };
+  std::vector<Entry> entries;
+  for (const auto &chunk : s.chunks)
+    for (const auto &p : chunk.packets)
+      entries.push_back({chunk.source, p, p.time - (p.video ? s.start : s.audio_start)});
+  std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.time < b.time; });
+  std::vector<uint8_t> bytes;
+  for (const auto &entry : entries) {
+    const auto &p = entry.packet;
+    if (!entry.chunk->Read(p, bytes) || !segment.AddFrame(bytes.data(), bytes.size(), p.video ? 1 : 2, entry.time, p.key))
+      return false;
+    (p.video ? next_video : next_audio) = p.time + 1;
+  }
+  return true;
+}
+
+API int nrr_export(RecordingSnapshot *s, const char *path) {
+  RecordingExport output;
+  if (!output.Init(*s, path) || !output.Append(*s) || !output.Finish(s->end)) {
+    s->error = "Recording export read/write/finalization failed (check disk space).";
+    return 0;
+  }
+  return 1;
+}
+
+API int nrr_stream_begin(Recorder *r, const char *path, uint64_t from_us) {
+  if (r->exporting) return r->Fail("A manual export is already active.");
+  r->exporting = std::make_unique<RecordingExport>();
+  r->exporting->path = path;
+  r->export_from = from_us;
+  return 1;
+}
+
+API int nrr_stream_update(Recorder *r, uint64_t end_us, int finish) {
+  auto &output = *r->exporting;
+  // Only consume packets already ordered into the backing chunks. Audio has
+  // decoder preroll, so hold its tail until video reaches the same mux time.
+  const auto end = finish ? std::min(end_us * 1000, r->audio_samples * 1000000000 / 48000)
+      : std::min({end_us * 1000, r->video_watermark, r->audio_watermark});
+  RecordingSnapshot s;
+  if (!output.initialized) {
+    std::unique_ptr<RecordingSnapshot> initial(nrr_snapshot(r, r->export_from, end / 1000));
+    if (!initial) return 0;
+    if (!output.Init(*initial, output.path.c_str())) return r->Fail("Could not open progressive recording.");
+    output.next_video = output.start;
+    output.next_audio = output.audio_start;
+  }
+  s.start = output.start; s.audio_start = output.audio_start; s.end = end;
+  const auto audio_end = finish ? end : end - (s.start - s.audio_start);
+  const auto from = std::min(output.next_video, output.next_audio);
+  size_t first = r->chunks.size();
+  while (first > 0 && r->chunks[first - 1]->start > from) --first;
+  if (first > 0) --first;
+  for (size_t i = first; i < r->chunks.size(); ++i) {
+    SnapshotChunk saved{r->chunks[i], {}};
+    for (const auto &p : saved.source->packets)
+      if (p.time >= (p.video ? output.next_video : output.next_audio) && p.time < (p.video ? end : audio_end))
+        saved.packets.push_back(p);
+    if (!saved.packets.empty()) s.chunks.push_back(std::move(saved));
+  }
+  if (!output.Append(s)) return r->Fail("Progressive recording write failed.");
+  // The growing WebM now owns earlier packets. Keep only the ordinary recent
+  // history plus the small unexported tail, rather than two full long recordings.
+  r->retain_from = std::min(output.next_video, output.next_audio);
+  if (finish) {
+    if (!output.Finish(end)) return r->Fail("Progressive recording finalization failed.");
+    r->exporting.reset();
+  }
+  return 1;
+}
+
+API int nrr_finish(Recorder *r) {
+  if (!r->Flush(true) || !r->writer.Close()) return r->Fail("Recording buffer finalization failed.");
+  if (r->retain_from == 0) {
+    std::unique_ptr<RecordingSnapshot> snap(nrr_snapshot(r, 0, UINT64_MAX / 1000));
+    if (!snap || !nrr_export(snap.get(), r->path.c_str())) return r->Fail(snap ? snap->error.c_str() : "No frames to save.");
+  }
+  return 1;
+}
+API void nrr_end_video(Recorder *r) { r->video_watermark = UINT64_MAX; }
+API void nrr_destroy(Recorder *r) { delete r; }
