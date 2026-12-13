@@ -42,7 +42,7 @@ namespace NativeRuntimeRecorder.Tests
             internal readonly ManualResetEventSlim PartGate = new(true);
             internal readonly ConcurrentQueue<string> Checked = new();
             internal readonly ConcurrentDictionary<string, long> Stored = new();
-            internal int MissingProgressive;
+            internal int MissingProgressive, NotFound;
             internal long CompletedSize;
             readonly Stopwatch clock = Stopwatch.StartNew();
             internal long Now => clock.ElapsedMilliseconds;
@@ -90,6 +90,7 @@ namespace NativeRuntimeRecorder.Tests
                 if (!match.Success || progressive && !Progressive)
                 {
                     if (progressive) Interlocked.Increment(ref MissingProgressive);
+                    Interlocked.Increment(ref NotFound);
                     Reply(context, 404, "{}");
                 }
                 else if (match.Groups[3].Value == "upload" && !progressive)
@@ -329,6 +330,42 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(service.MissingProgressive, Is.EqualTo(1), "Only the first upload tries the progressive route.");
             var file = File.ReadAllBytes(saved[0]);
             Assert.That(service.Parts.OrderBy(part => part.Key).SelectMany(part => part.Value).SequenceEqual(file), Is.True);
+            Assert.That(service.CompletedHash, Is.EqualTo(entry.Hash));
+            Assert.That(service.Errors, Is.Empty);
+            Directory.Delete(directory, true);
+        }
+
+        // Recordings found in the folder (made before uploads were set up, or copied there) have no progressive upload. After
+        // the uploader restarts they still upload by hash, and the progressive route stays available for new recordings.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator FoundRecordingsUploadByHashAfterRestart()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            service = new FakeService();
+            directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", "upload-" + Guid.NewGuid().ToString("N"));
+            scene = new GameObject("Upload fixture", typeof(Camera), typeof(AudioListener));
+            var recorder = ScreenRecorder.Instance;
+            recorder.OutputDirectory = directory;
+            var saved = new System.Collections.Generic.List<string>();
+            recorder.Saved += saved.Add;
+            yield return Record(recorder, Path.Combine(directory, "found.webm"), saved);
+
+            var uploader = RecordingUploader.Instance;
+            uploader.UploadAllowed = () => false;
+            uploader.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+            yield return WaitFor(() => uploader.Recordings.Any(value => value.Path == saved[0]), 10);
+            uploader.SetConsent(true); // Saves the found file's record.
+            Object.Destroy(uploader.gameObject);
+            yield return null;
+
+            uploader = RecordingUploader.Instance;
+            uploader.Uploadable = _ => true; // Recorded before the uploader set its tags.
+            uploader.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+            yield return WaitFor(() => uploader.Recordings.Any(value => value.Path == saved[0]), 10);
+            var entry = uploader.Recordings.First(value => value.Path == saved[0]);
+            yield return WaitFor(() => entry.State is UploadState.Synced or UploadState.Rejected or UploadState.WaitingToRetry, 60);
+            Assert.That(entry.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
+            Assert.That(service.NotFound, Is.Zero, "A found recording has no progressive upload to resume.");
             Assert.That(service.CompletedHash, Is.EqualTo(entry.Hash));
             Assert.That(service.Errors, Is.Empty);
             Directory.Delete(directory, true);

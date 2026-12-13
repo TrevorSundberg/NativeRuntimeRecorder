@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- Recordings the uploader found in the folder, rather than recorded itself (for example, ones made before uploads were set up), upload by hash after the game restarts. Before, their saved state read back as an empty progressive upload: each such file first failed against the progressive route, and that turned progressive uploads off for new recordings for the rest of the session.
+
 ## 2.0.0
 
 - **Breaking:** nothing assumes a 1920×1080 screen any more. `VideoBitsPerPixel` (default 0.21) replaces `VideoKbps` in `RecorderOptions` and `ScreenRecorder`: the bitrate is bits per pixel × width × height × frame rate, so quality is the same at any resolution and frame rate. `ScreenRecorder.VideoKbps` is now read-only and reports the current recording's bitrate. Serialized `VideoKbps` values are not carried over.

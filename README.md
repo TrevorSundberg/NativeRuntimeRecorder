@@ -21,7 +21,7 @@ https://github.com/TrevorSundberg/NativeRuntimeRecorder.git
 or add it to `Packages/manifest.json`:
 
 ```json
-"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v2.0.0"
+"com.trevorsundberg.native-runtime-recorder": "https://github.com/TrevorSundberg/NativeRuntimeRecorder.git#v2.0.1"
 ```
 
 Requires Unity 2022.3 or newer, compute shaders and asynchronous GPU readback (all desktop and modern mobile graphics APIs). On platforms without a plugin (WebGL, consoles, UWP) everything compiles, and `ScreenRecorder.IsSupported` returns false with a reason.

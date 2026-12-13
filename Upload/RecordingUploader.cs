@@ -175,6 +175,8 @@ namespace NativeRuntimeRecorder.Upload
             DontDestroyOnLoad(gameObject);
             statePath = StatePath;
             if (File.Exists(statePath)) state = JsonUtility.FromJson<SavedState>(File.ReadAllText(statePath));
+            // JsonUtility saves a null string as "": an empty upload ID means none, so found files upload by hash.
+            foreach (var file in state.files) if (file.uploadId?.Length == 0) file.uploadId = null;
             if (string.IsNullOrEmpty(state.clientId)) { state.clientId = Guid.NewGuid().ToString("N"); Save(); }
             directory = ScreenRecorder.DefaultOutputDirectory();
             ScreenRecorder.Created += Attach;
