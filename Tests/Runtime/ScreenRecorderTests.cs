@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using NUnit.Framework;
 using UnityEngine;
@@ -259,11 +260,11 @@ namespace NativeRuntimeRecorder.Tests
             var path = TestPath("depth");
             Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
             Assert.That((recorder.DepthWidth, recorder.DepthHeight), Is.EqualTo((Mathf.RoundToInt(Screen.width * .5f), Mathf.RoundToInt(Screen.height * .5f))));
+            // Blank once a second is encoded, and record a second more: the recording's own clock, however slowly it started.
             var start = Time.realtimeSinceStartup;
-            while (Time.realtimeSinceStartup - start < 1.5f) yield return null;
+            while (recorder.EncodedSeconds < 1 && Time.realtimeSinceStartup - start < 20) yield return null;
             recorder.DepthBlanked = true;
-            while (Time.realtimeSinceStartup - start < 2.5f) yield return null;
-            var blankedAt = Time.realtimeSinceStartup - start;
+            while (recorder.EncodedSeconds < 2 && Time.realtimeSinceStartup - start < 30) yield return null;
             recorder.StopRecording();
             slowFrames(); slowFrames = null;
             while (saved == null && failed == null && Time.realtimeSinceStartup - start < 40) yield return null;
@@ -286,25 +287,34 @@ namespace NativeRuntimeRecorder.Tests
                 var d = new Texture2D(width, height, TextureFormat.R8, false, true);
                 try
                 {
-                    playback.Seek(1);
+                    // Rows are top-down. Eye depth 4.5 m: 32 + 203 * log(1000 / 4.5) / log(1000 / 0.5).
+                    var expected = 32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000);
+                    // Every 0.1 s: the wall's depth from the start until blanking began (where on the recording's clock depends on
+                    // how quickly the session started), not one frame without it before then, and no depth from then on.
+                    var samples = new List<(double time, int wall)>();
+                    for (var time = .1; time < playback.Duration - .05; time += .1)
+                    {
+                        playback.Seek(time);
+                        var sampled = Time.realtimeSinceStartup;
+                        while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - sampled < 5) yield return null;
+                        samples.Add((time, d.GetPixelData<byte>(0)[height / 4 * width + width / 2]));
+                    }
+                    var trace = string.Join(" ", samples.Select(s => $"{s.time:0.0}={s.wall}"));
+                    var blanked = samples.FindIndex(s => s.wall < 24);
+                    Assert.That(blanked, Is.GreaterThanOrEqualTo(5), "Half a second of depth before blanking: " + trace);
+                    Assert.That(samples.Take(blanked).All(s => Mathf.Abs(s.wall - expected) <= 5), Is.True, "Depth in every frame until blanking: " + trace);
+                    Assert.That(samples.Skip(blanked).All(s => s.wall < 24), Is.True, "No depth once blanked: " + trace);
+
+                    playback.Seek(samples[blanked / 2].time);
                     var waited = Time.realtimeSinceStartup;
                     while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
                     var depth = d.GetPixelData<byte>(0);
-                    // Rows are top-down. Eye depth 4.5 m: 32 + 203 * log(1000 / 4.5) / log(1000 / 0.5).
-                    var expected = 32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000);
                     Assert.That(depth[height / 4 * width + width / 2], Is.EqualTo(expected).Within(5), "The wall, in the top half.");
                     Assert.That(depth[height * 3 / 4 * width + width / 2], Is.EqualTo(DepthVideo.FarLuma).Within(4), "Nothing below: as far as recorded.");
                     Assert.That(depth[height / 4 * width + width / 8], Is.EqualTo(32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000)).Within(5),
                         "Eye depth, not distance: the same across the wall.");
-                    for (var time = .2; time < 1.4; time += .1)
-                    {
-                        playback.Seek(time);
-                        waited = Time.realtimeSinceStartup;
-                        while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
-                        Assert.That(d.GetPixelData<byte>(0)[height / 4 * width + width / 2], Is.EqualTo(expected).Within(5), $"Depth at {time:0.0} s");
-                    }
 
-                    playback.Seek(blankedAt - .2);
+                    playback.Seek(samples[^1].time);
                     waited = Time.realtimeSinceStartup;
                     while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
                     depth = d.GetPixelData<byte>(0);

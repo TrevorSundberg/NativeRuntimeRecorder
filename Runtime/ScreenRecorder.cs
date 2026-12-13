@@ -476,6 +476,9 @@ namespace NativeRuntimeRecorder
         // NativeRuntimeRecorder.URP): its pipeline's cameras then skip the end-of-camera conversion.
         internal static bool PipelineConvertsDepth;
 
+        // Seconds the current recording has encoded (tests time their actions by the recording's own clock).
+        internal double EncodedSeconds => session != null ? System.Threading.Interlocked.Read(ref session.EncodedMicroseconds) / 1e6 : 0;
+
         // The depth camera, on frames that will be captured (call once per render of a camera: it notes the depth camera rendered).
         internal bool WantsDepthFrom(Camera camera) =>
             session != null && capture != null && capture.HasDepth && camera.cameraType == CameraType.Game &&
