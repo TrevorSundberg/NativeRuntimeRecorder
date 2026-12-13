@@ -55,8 +55,8 @@ case "$target" in
             export CROSS=x86_64-w64-mingw32-; vpx_args+=(--target=x86_64-win64-gcc); processor=AMD64; output=Windows/x86_64
         else
             export CROSS=aarch64-w64-mingw32-; vpx_args+=(--target=arm64-win64-gcc); processor=aarch64; output=Windows/ARM64
-            # Every Windows ARM64 CPU has NEON; Opus has no MinGW runtime detection for it.
-            cmake_args+=(-DOPUS_MAY_HAVE_NEON=OFF -DOPUS_PRESUME_NEON=ON)
+            # Opus implements Windows ARM64 CPU detection only for MSVC; its C path is ample for 48 kHz audio.
+            cmake_args+=(-DOPUS_DISABLE_INTRINSICS=ON)
         fi
         cmake_args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=$processor
             -DCMAKE_C_COMPILER=${CROSS}gcc -DCMAKE_CXX_COMPILER=${CROSS}g++)
