@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.2
+
+- Every video frame is timed on the frame-rate grid. A game stall is still cut to one frame at `MinimumFrameRate` on average, but rounded to whole frames: before, a cut of 50 ms at 30 fps left every later frame half a frame off the grid, and FFmpeg's strict decode (with the nominal frame rate) reported two frames in one slot as non-monotonic timestamps. A service validating uploads that way rejected such recordings, and their depth videos.
+
 ## 2.1.1
 
 - `<depth-video>` holds playback (pauses the video, then resumes it) while the 3D view lacks depth: until the depth video has loaded, and while the presented frame's depth is still decoding. The element has a `waiting` attribute meanwhile (`waitingForDepth`). After a seek it shows the video's own picture until the new frame's depth is ready, never the view of the frame before the seek.

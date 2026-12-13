@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using NUnit.Framework;
@@ -541,6 +542,36 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(session.AudioOverruns, Is.Zero);
         }
 
+        // A stall cut to one frame at the minimum rate (1.5 frames at 30 fps) leaves every frame on the 1/30 s grid, as tools
+        // that assume the nominal rate need: FFmpeg's strict decode rejected half-frame times (two frames in one slot).
+        [TestCase(30), TestCase(24), TestCase(60), Timeout(30000)]
+        public void StallsKeepEveryFrameOnTheFrameGrid(int frameRate)
+        {
+            Create(frameRate: frameRate);
+            // Audio through the last frame, so encoding never waits for it in real time.
+            session.PushAudioAt(new float[192000], 1, 0.0, 48000, 0.0);
+            var pixels = Gray();
+            var frames = new long[] { 0, 1, 2, 30, 31, 32, 33, 70, 71, 90, 91 };
+            var times = new List<long>();
+            for (var i = 0; i < frames.Length; ++i)
+            {
+                Submit(frames[i] * 1000000L / frameRate, pixels);
+                WaitEncoded(i + 1);
+                times.Add(session.videoTimestamp);
+            }
+            var slots = times.Select(time => time * frameRate / 1000000.0).ToList();
+            Assert.That(slots.All(slot => Math.Abs(slot - Math.Round(slot)) < .001), Is.True, "On the grid: " + string.Join(", ", slots));
+            for (var i = 1; i < slots.Count; ++i)
+            {
+                var step = Math.Round(slots[i]) - Math.Round(slots[i - 1]);
+                Assert.That(step, Is.GreaterThanOrEqualTo(1), "One frame per slot: " + string.Join(", ", slots));
+                // A stall's cut, on average one frame at the minimum frame rate, is at most a frame more than that.
+                Assert.That(step, Is.LessThanOrEqualTo(Math.Ceiling(frameRate / (double)RecordingSession.DefaultMinimumFrameRate)), string.Join(", ", slots));
+            }
+            WaitFinished();
+            File.Delete(session.Path);
+        }
+
         [Test, Timeout(30000)]
         public void StallsCompactVideoAndAudioTogetherWithSoftJoinsAndBoundedStopTail()
         {
@@ -555,8 +586,9 @@ namespace NativeRuntimeRecorder.Tests
                 Submit(times[i], pixels);
                 WaitEncoded(i + 1);
             }
-            Assert.That(session.videoTimestamp, Is.EqualTo(83334L));
-            Assert.That(session.audioTimelineSamples, Is.EqualTo(4000L));
+            // Five frames: one, the stall cut to three (50 ms at 60 fps), and one.
+            Assert.That(session.videoTimestamp, Is.EqualTo(83333L));
+            Assert.That(session.audioTimelineSamples, Is.EqualTo(3999L));
             Assert.That(session.lastLeft, Is.EqualTo(-.6f).Within(.0001), "Resume uses post-stall audio, not the repeated pre-stall sound.");
             var pcm = session.opus;
             Assert.That(pcm[160 * 2], Is.GreaterThan(.59f));
@@ -567,8 +599,8 @@ namespace NativeRuntimeRecorder.Tests
             Thread.MemoryBarrier(); session.Stopping = session.CaptureEnded = true;
             Assert.That(SpinWait.SpinUntil(() => session.Finished, 5000), Is.True);
             Assert.That(session.Error, Is.Null);
-            Assert.That(session.EncodedMicroseconds, Is.EqualTo(133334L));
-            Assert.That(session.audioTimelineSamples, Is.EqualTo(6400L));
+            Assert.That(session.EncodedMicroseconds, Is.EqualTo(133333L));
+            Assert.That(session.audioTimelineSamples, Is.EqualTo(6399L));
             Assert.That(session.AudioOverruns, Is.Zero);
             File.Delete(session.Path);
         }

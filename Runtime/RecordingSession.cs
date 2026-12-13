@@ -149,6 +149,10 @@ namespace NativeRuntimeRecorder
         readonly long MaximumFrameMicroseconds;
         const int JoinSamples = 240; // 5 ms at 48 kHz; soften cuts without changing pitch.
         long sourceVideoTimestamp = -1;
+        // The video timeline in output frames: each frame advances it by its time since the last, cut to one frame at the
+        // minimum frame rate after a stall and at least a whole frame. Frames start at whole frames of it, on the 1/fps grid,
+        // so nothing that assumes the nominal rate (FFmpeg among them) sees two frames round to the same slot.
+        double timelineFrames;
         internal long videoTimestamp, audioTimelineSamples;
         internal int joinRemaining;
         internal float lastLeft;
@@ -428,12 +432,24 @@ namespace NativeRuntimeRecorder
             }
         }
 
+        long FrameTime(double frames) => (long)Math.Round(frames, MidpointRounding.AwayFromZero) * 1000000L / fps;
+
+        // Output frames for a time between source frames: whole frames when it is one (capture times are whole frames
+        // rounded to microseconds), cut to one frame at the minimum frame rate, and at least one.
+        double TimelineSteps(long microseconds)
+        {
+            var frames = Math.Min(microseconds, MaximumFrameMicroseconds) * (double)fps / 1000000;
+            if (Math.Abs(frames - Math.Round(frames)) < .001) frames = Math.Round(frames);
+            return Math.Max(1, frames);
+        }
+
         void AdvanceTimeline(IntPtr encoder, long timestamp)
         {
             if (sourceVideoTimestamp >= 0)
             {
                 var delta = Math.Max(1, timestamp - sourceVideoTimestamp);
-                videoTimestamp += Math.Min(delta, MaximumFrameMicroseconds);
+                timelineFrames += TimelineSteps(delta);
+                videoTimestamp = FrameTime(timelineFrames);
                 EncodeAudioInterval(encoder, sourceVideoTimestamp, videoTimestamp);
                 // Do not splice ordinary timestamp rounding: only cuts larger than
                 // one output sample need a join.
@@ -496,7 +512,7 @@ namespace NativeRuntimeRecorder
                         MaxEncodeMilliseconds = Math.Max(MaxEncodeMilliseconds, elapsed);
                         Interlocked.Increment(ref EncodedFrames);
                         if (Stopping) CaptureEnded = true;
-                        Interlocked.Exchange(ref EncodedMicroseconds, videoTimestamp + Math.Min(MaximumFrameMicroseconds, 1000000 / fps));
+                        Interlocked.Exchange(ref EncodedMicroseconds, FrameTime(timelineFrames + 1));
                         Interlocked.Exchange(ref BufferedBytes, (long)nrr_buffer_bytes(encoder));
                         if (manualPath != null && EncodedMicroseconds >= nextExportUpdate) UpdateManual(encoder, false);
                     }
@@ -506,8 +522,7 @@ namespace NativeRuntimeRecorder
                 if (EncodedFrames == 0 && !Rolling) throw new IOException("No GPU frames were captured; the partial recording was preserved.");
                 if (EncodedFrames == 0 && manualPath != null) throw new IOException("No frames were captured before the recording stopped.");
                 nrr_end_video(encoder);
-                var end = videoTimestamp + Math.Min(MaximumFrameMicroseconds,
-                    Math.Max(1000000 / fps, StopTimestamp - sourceVideoTimestamp));
+                var end = FrameTime(timelineFrames + TimelineSteps(Math.Max(1000000 / fps, StopTimestamp - sourceVideoTimestamp)));
                 EncodeAudioInterval(encoder, sourceVideoTimestamp, end, true);
                 if (opusSamples > 0)
                 {
