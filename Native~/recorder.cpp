@@ -27,6 +27,10 @@ class FileWriter : public mkvmuxer::IMkvWriter {
   FILE *file = nullptr;
 
 public:
+  // Uploads use fixed parts. Part one holds mutable container headers; once a
+  // later part is advertised as sealed its bytes never change, even when finalizing.
+  static constexpr int64_t PartSize = 8 * 1024 * 1024;
+  int64_t cluster_start = 0, sealed = 0;
   ~FileWriter() override {
     if (file)
       fclose(file);
@@ -46,7 +50,14 @@ public:
     return fclose(value) == 0;
   }
   mkvmuxer::int32 Write(const void *bytes, mkvmuxer::uint32 size) override {
+    const auto position = Position();
+    if (position < sealed && position + size > PartSize) return -1;
     return fwrite(bytes, 1, size, file) == size ? 0 : -1;
+  }
+  bool Seal() {
+    if (fflush(file) != 0) return false;
+    sealed = cluster_start / PartSize * PartSize;
+    return true;
   }
   mkvmuxer::int64 Position() const override {
 #ifdef _WIN32
@@ -63,7 +74,9 @@ public:
 #endif
   }
   bool Seekable() const override { return true; }
-  void ElementStartNotify(mkvmuxer::uint64, mkvmuxer::int64) override {}
+  void ElementStartNotify(mkvmuxer::uint64 id, mkvmuxer::int64 position) override {
+    if (id == 0x1F43B675) cluster_start = position;
+  }
 };
 
 // The same muxer packages saved snapshots and a growing manual recording.
@@ -105,6 +118,7 @@ struct Recorder {
   std::string error;
   std::unique_ptr<RecordingExport> exporting;
   uint64_t export_from = 0;
+  std::vector<std::pair<std::string, std::string>> tags;
   std::array<unsigned char, 4000> opus_packet{};
 
   ~Recorder() {
@@ -139,7 +153,7 @@ struct Recorder {
   }
 };
 
-API int nrr_version() { return 1; }
+API int nrr_version() { return 2; }
 
 API Recorder *nrr_create(const char *path, const char *temp_directory, int width, int height, int fps, int kbps, int threads) {
   auto r = std::make_unique<Recorder>();
@@ -241,6 +255,7 @@ API uint64_t nrr_buffer_bytes(Recorder *r) {
 API RecordingSnapshot *nrr_snapshot(Recorder *r, uint64_t from_us, uint64_t end_us) {
   auto snap = std::make_unique<RecordingSnapshot>();
   snap->width = r->width; snap->height = r->height; snap->fps = r->fps; snap->preskip = r->preskip;
+  snap->tags = r->tags;
   snap->end = std::min(end_us * 1000, r->audio_samples * 1000000000 / 48000);
   bool found = false;
   // Start on the closest preceding keyframe, never on a dependent VP9 frame.
@@ -271,6 +286,12 @@ bool RecordingExport::Init(const RecordingSnapshot &s, const char *output) {
   segment.GetSegmentInfo()->set_timecode_scale(1000000);
   segment.set_max_cluster_duration(2000000000ULL);
   segment.GetSegmentInfo()->set_writing_app("NativeRuntimeRecorder");
+  if (!s.tags.empty()) {
+    auto *tag = segment.AddTag();
+    if (!tag) return false;
+    for (const auto &value : s.tags)
+      if (!tag->add_simple_tag(value.first.c_str(), value.second.c_str())) return false;
+  }
   const auto video_track = segment.AddVideoTrack(s.width, s.height, 1);
   auto *vt = static_cast<mkvmuxer::VideoTrack *>(segment.GetTrackByNumber(video_track));
   vt->set_codec_id("V_VP9"); vt->set_frame_rate(s.fps);
@@ -306,7 +327,7 @@ bool RecordingExport::Append(const RecordingSnapshot &s) {
       return false;
     (p.video ? next_video : next_audio) = p.time + 1;
   }
-  return true;
+  return writer.Seal();
 }
 
 API int nrr_export(RecordingSnapshot *s, const char *path) {
@@ -326,7 +347,8 @@ API int nrr_stream_begin(Recorder *r, const char *path, uint64_t from_us) {
   return 1;
 }
 
-API int nrr_stream_update(Recorder *r, uint64_t end_us, int finish) {
+// Returns the byte length of immutable upload parts (>= 0), or -1 on failure.
+API int64_t nrr_stream_update(Recorder *r, uint64_t end_us, int finish) {
   auto &output = *r->exporting;
   // Only consume packets already ordered into the backing chunks. Audio has
   // decoder preroll, so hold its tail until video reaches the same mux time.
@@ -335,8 +357,8 @@ API int nrr_stream_update(Recorder *r, uint64_t end_us, int finish) {
   RecordingSnapshot s;
   if (!output.initialized) {
     std::unique_ptr<RecordingSnapshot> initial(nrr_snapshot(r, r->export_from, end / 1000));
-    if (!initial) return 0;
-    if (!output.Init(*initial, output.path.c_str())) return r->Fail("Could not open progressive recording.");
+    if (!initial) return -1;
+    if (!output.Init(*initial, output.path.c_str())) { r->Fail("Could not open progressive recording."); return -1; }
     output.next_video = output.start;
     output.next_audio = output.audio_start;
   }
@@ -353,15 +375,16 @@ API int nrr_stream_update(Recorder *r, uint64_t end_us, int finish) {
         saved.packets.push_back(p);
     if (!saved.packets.empty()) s.chunks.push_back(std::move(saved));
   }
-  if (!output.Append(s)) return r->Fail("Progressive recording write failed.");
+  if (!output.Append(s)) { r->Fail("Progressive recording write failed."); return -1; }
+  const auto sealed = output.writer.sealed;
   // The growing WebM now owns earlier packets. Keep only the ordinary recent
   // history plus the small unexported tail, rather than two full long recordings.
   r->retain_from = std::min(output.next_video, output.next_audio);
   if (finish) {
-    if (!output.Finish(end)) return r->Fail("Progressive recording finalization failed.");
+    if (!output.Finish(end)) { r->Fail("Progressive recording finalization failed."); return -1; }
     r->exporting.reset();
   }
-  return 1;
+  return sealed;
 }
 
 API int nrr_finish(Recorder *r) {
@@ -370,6 +393,12 @@ API int nrr_finish(Recorder *r) {
     std::unique_ptr<RecordingSnapshot> snap(nrr_snapshot(r, 0, UINT64_MAX / 1000));
     if (!snap || !nrr_export(snap.get(), r->path.c_str())) return r->Fail(snap ? snap->error.c_str() : "No frames to save.");
   }
+  return 1;
+}
+// Metadata written into every later export (for example an app or build marker).
+API int nrr_tag(Recorder *r, const char *name, const char *value) {
+  if (!name || !*name || !value) return r->Fail("Recording tags need a name and value.");
+  r->tags.emplace_back(name, value);
   return 1;
 }
 API void nrr_end_video(Recorder *r) { r->video_watermark = UINT64_MAX; }

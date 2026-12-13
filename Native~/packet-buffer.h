@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -105,5 +106,6 @@ struct RecordingSnapshot {
   std::vector<SnapshotChunk> chunks;
   uint64_t start = 0, audio_start = 0, end = 0;
   int width, height, fps, preskip;
+  std::vector<std::pair<std::string, std::string>> tags;
   std::string error;
 };

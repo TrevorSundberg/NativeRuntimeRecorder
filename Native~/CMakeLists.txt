@@ -17,10 +17,11 @@ if(NRR_STATIC)
 else()
     set(library_type SHARED)
 endif()
-add_library(native_runtime_recorder ${library_type} recorder.cpp
+add_library(native_runtime_recorder ${library_type} recorder.cpp playback.cpp
     "${WEBM_SOURCE}/mkvmuxer/mkvmuxer.cc"
     "${WEBM_SOURCE}/mkvmuxer/mkvmuxerutil.cc"
-    "${WEBM_SOURCE}/mkvmuxer/mkvwriter.cc")
+    "${WEBM_SOURCE}/mkvmuxer/mkvwriter.cc"
+    "${WEBM_SOURCE}/mkvparser/mkvparser.cc")
 target_include_directories(native_runtime_recorder PRIVATE "${CODEC_PREFIX}/include" "${WEBM_SOURCE}")
 find_package(Threads REQUIRED)
 target_link_libraries(native_runtime_recorder PRIVATE "${CODEC_PREFIX}/lib/libvpx.a" "${CODEC_PREFIX}/lib/libopus.a" Threads::Threads)

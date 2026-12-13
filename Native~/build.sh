@@ -33,7 +33,7 @@ compile() {
     mkdir -p "$work/vpx"
     (cd "$work/vpx"
         "$build/src/vpx/configure" "${vpx_args[@]}" --disable-examples --disable-tools --disable-docs \
-            --disable-unit-tests --disable-vp8 --disable-vp9-decoder --enable-pic --prefix="$prefix"
+            --disable-unit-tests --disable-vp8 --enable-pic --prefix="$prefix"
         make -j "$jobs"
         make install)
     cmake -S "$build/src/opus" -B "$work/opus" -G Ninja "${cmake_args[@]}" -DCMAKE_INSTALL_PREFIX="$prefix" \
