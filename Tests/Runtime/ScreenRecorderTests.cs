@@ -13,6 +13,7 @@ namespace NativeRuntimeRecorder.Tests
     {
         GameObject scene;
         LogGuard log;
+        System.Action slowFrames;
 
         [SetUp]
         public void SetUp() => log = new LogGuard();
@@ -20,6 +21,7 @@ namespace NativeRuntimeRecorder.Tests
         [TearDown]
         public void TearDown()
         {
+            slowFrames?.Invoke(); slowFrames = null;
             Object.Destroy(scene);
             if (ScreenRecorder.Existing != null) Object.Destroy(ScreenRecorder.Existing.gameObject);
             log.AssertClean();
@@ -226,7 +228,8 @@ namespace NativeRuntimeRecorder.Tests
         }
 
         // Depth of the camera's own view in every pipeline: a wall across the top half 4.5 m away, nothing below. Blanking
-        // part way through records no depth without interrupting the recording.
+        // part way through records no depth without interrupting the recording. Slow frames (10 ms between the camera and
+        // the frame's capture) still record the depth of every captured frame.
         [UnityTest, Timeout(90000)]
         public IEnumerator DepthVideoRecordsTheCameraDepthUprightAndBlanksOnRequest()
         {
@@ -248,6 +251,11 @@ namespace NativeRuntimeRecorder.Tests
             string saved = null, failed = null;
             recorder.Saved += path => saved = path;
             recorder.Failed += message => failed = message;
+            void Slow(Camera rendered) { if (rendered == camera) System.Threading.Thread.Sleep(10); }
+            void SlowPipeline(UnityEngine.Rendering.ScriptableRenderContext context, Camera rendered) => Slow(rendered);
+            Camera.onPostRender += Slow;
+            UnityEngine.Rendering.RenderPipelineManager.endCameraRendering += SlowPipeline;
+            slowFrames = () => { Camera.onPostRender -= Slow; UnityEngine.Rendering.RenderPipelineManager.endCameraRendering -= SlowPipeline; };
             var path = TestPath("depth");
             Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
             Assert.That((recorder.DepthWidth, recorder.DepthHeight), Is.EqualTo((Mathf.RoundToInt(Screen.width * .5f), Mathf.RoundToInt(Screen.height * .5f))));
@@ -257,6 +265,7 @@ namespace NativeRuntimeRecorder.Tests
             while (Time.realtimeSinceStartup - start < 2.5f) yield return null;
             var blankedAt = Time.realtimeSinceStartup - start;
             recorder.StopRecording();
+            slowFrames(); slowFrames = null;
             while (saved == null && failed == null && Time.realtimeSinceStartup - start < 40) yield return null;
             Assert.That(failed, Is.Null);
             Assert.That(recorder.ReadbackErrors, Is.Zero);
@@ -287,6 +296,13 @@ namespace NativeRuntimeRecorder.Tests
                     Assert.That(depth[height * 3 / 4 * width + width / 2], Is.EqualTo(DepthVideo.FarLuma).Within(4), "Nothing below: as far as recorded.");
                     Assert.That(depth[height / 4 * width + width / 8], Is.EqualTo(32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000)).Within(5),
                         "Eye depth, not distance: the same across the wall.");
+                    for (var time = .2; time < 1.4; time += .1)
+                    {
+                        playback.Seek(time);
+                        waited = Time.realtimeSinceStartup;
+                        while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
+                        Assert.That(d.GetPixelData<byte>(0)[height / 4 * width + width / 2], Is.EqualTo(expected).Within(5), $"Depth at {time:0.0} s");
+                    }
 
                     playback.Seek(blankedAt - .2);
                     waited = Time.realtimeSinceStartup;

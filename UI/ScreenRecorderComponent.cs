@@ -13,6 +13,8 @@ namespace NativeRuntimeRecorder
         [Tooltip("Where recording works. Disable or remove the component to turn it off.")]
         [SerializeField] Availability availability = Availability.Always;
         [SerializeField] RecorderOptions options = new();
+        [Tooltip("With Record Depth: the camera whose depth is recorded. Empty uses the main camera.")]
+        [SerializeField] Camera depthCamera;
         [Header("Hotkeys")]
         [Tooltip("Starts and stops a recording. None disables it.")]
         [SerializeField] KeyCode toggleKey = KeyCode.F9;
@@ -31,6 +33,7 @@ namespace NativeRuntimeRecorder
         public Availability Availability { get => availability; set => availability = value; }
         /// <summary>The options this component applies. Call <see cref="ApplyOptions"/> after changing them at runtime.</summary>
         public RecorderOptions Options => options;
+        public Camera DepthCamera { get => depthCamera; set { depthCamera = value; if (ScreenRecorder.Existing != null && isActiveAndEnabled) ScreenRecorder.Existing.DepthCamera = value; } }
         public KeyCode ToggleKey { get => toggleKey; set => toggleKey = value; }
         public HotkeyModifiers ToggleModifiers { get => toggleModifiers; set => toggleModifiers = value; }
         public KeyCode SaveRecentKey { get => saveRecentKey; set => saveRecentKey = value; }
@@ -43,6 +46,7 @@ namespace NativeRuntimeRecorder
             if (!isActiveAndEnabled || !availability.Allowed()) return;
             var recorder = ScreenRecorder.Instance;
             recorder.Apply(options);
+            if (depthCamera != null) recorder.DepthCamera = depthCamera;
             indicator = showIndicator ? new ScreenIndicator { Font = indicatorFont } : null;
             recorder.Indicator = indicator;
         }

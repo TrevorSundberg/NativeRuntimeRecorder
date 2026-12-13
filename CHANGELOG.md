@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0
+
+- **Depth recording.** `RecordDepth` (off by default) also records the depth camera's depth as `Name.depth.webm` beside each recording: same frames, timestamps and keyframes, luma-only log distance (`DepthVideo`), at half size and a small bitrate. One compute dispatch per captured frame converts the camera's existing depth texture into the color frame's readback; no extra render pass. Works in the built-in pipeline, URP 17+ (render graph; the optional `NativeRuntimeRecorder.URP` assembly) and HDRP. `DepthBlanked` records frames without depth mid-recording; `DepthRemap` follows a picture distorted after rendering, such as a lens effect. Settings: `DepthResolutionScale`, `DepthBitsPerPixel`, `DepthNear`, `DepthFar`, `DepthCamera`.
+- **3D playback.** `RecordingPlayer` opens a recording's depth video with it and shows it in 3D, turning toward `TiltTarget` (`HasDepth`, `Depth3D`, `DepthView`: `DepthViewSettings`). The video library has a 3D button, on by default, shown only for recordings with depth, and turns the view with the pointer. Straight on, the picture is exactly the video.
+- **`<depth-video>` web component** (`Web~`, released as a tarball with each GitHub release): the same 3D view in browsers (WebGL 1, WebCodecs), wrapping an ordinary `<video>` and its controls.
+- The library lists a recording and its depth video as one (`RecordingFile.DepthPath`). The uploader sends the depth video after its recording (`depthOf` in the upload body) and reports both as one entry, Synced only when both are.
+- The native plugins' interface version is 5.
 ## 2.0.1
 
 - Recordings the uploader found in the folder, rather than recorded itself (for example, ones made before uploads were set up), upload by hash after the game restarts. Before, their saved state read back as an empty progressive upload: each such file first failed against the progressive route, and that turned progressive uploads off for new recordings for the rest of the session.

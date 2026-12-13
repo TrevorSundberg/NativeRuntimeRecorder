@@ -26,7 +26,7 @@ namespace NativeRuntimeRecorder
         readonly CommandBuffer depthCommands;
         readonly int depthKernel, blankKernel, depthGroups;
         readonly LocalKeyword depthArray;
-        int depthFrame = -1;
+        int depthFrame = -1, depthCameraFrame = -1;
         internal RenderTexture Source { get; private set; }
 
         internal static bool IsSupported(out string error)
@@ -78,10 +78,9 @@ namespace NativeRuntimeRecorder
                 depthArray = new LocalKeyword(depthConversion, "NRR_DEPTH_ARRAY");
                 int depthLayoutWidth = (depth.Width + 7) & ~7, depthLayoutHeight = (depth.Height + 1) & ~1;
                 depthGroups = (depthLayoutWidth / 4 * depthLayoutHeight + 63) / 64;
-                depthConversion.SetInt("OutputOffset", FrameBytes(width, height) / 4);
-                depthConversion.SetInt("LayoutWidth", depthLayoutWidth); depthConversion.SetInt("LayoutHeight", depthLayoutHeight);
-                depthConversion.SetInt("DepthWidth", depth.Width); depthConversion.SetInt("DepthHeight", depth.Height);
-                depthConversion.SetFloat("Far", depth.Far); depthConversion.SetFloat("LogScale", 1 / Mathf.Log(depth.Far / depth.Near));
+                depthLayout = new[] { FrameBytes(width, height) / 4, depthLayoutWidth, depthLayoutHeight, depth.Width, depth.Height };
+                depthEncoding = new Vector4(depth.Far, 1 / Mathf.Log(depth.Far / depth.Near));
+                SetDepthConstants(null);
                 depthConversion.SetBuffer(blankKernel, OutputId, pixels);
                 depthCommands = new CommandBuffer { name = "Record depth" };
                 if (noRemap == null) noRemap = new Texture2D(1, 1, TextureFormat.RGHalf, false) { hideFlags = HideFlags.HideAndDontSave };
@@ -125,16 +124,44 @@ namespace NativeRuntimeRecorder
                 viewport == null && SystemInfo.graphicsUVStartsAtTop);
             RenderTexture.active = previous;
             conversion.Dispatch(0, (layoutWidth * layoutHeight / 16 + 127) / 128, 1, 1);
-            // The depth camera did not render in this frame or the last (disabled, or another view is shown): no depth.
-            if (depth != null && Time.frameCount - depthFrame > 1) depthConversion.Dispatch(blankKernel, depthGroups, 1, 1);
+            // The depth camera did not render in this frame or the last (disabled, or another view is shown): no depth. A frame
+            // that came later than predicted keeps the depth converted last, at most a capture interval old.
+            if (depth != null && (Time.frameCount - depthCameraFrame > 1 || depthFrame < 0)) depthConversion.Dispatch(blankKernel, depthGroups, 1, 1);
             frame.Request = AsyncGPUReadback.RequestIntoNativeArray(ref frame.Pixels, pixels, frame.Completed);
         }
 
         internal bool HasDepth => depth != null;
 
-        // Converting only on frames that will be captured; the small lead covers the time between the camera and the frame's end.
-        internal bool WantsDepth(RecordingSession session) =>
-            depth != null && session.Ready && !session.CaptureEnded && !session.Finished && (long)((session.Elapsed + .004) * frameRate) >= nextCaptureFrame;
+        static readonly int[] DepthLayoutIds = { Shader.PropertyToID("OutputOffset"), Shader.PropertyToID("LayoutWidth"),
+            Shader.PropertyToID("LayoutHeight"), Shader.PropertyToID("DepthWidth"), Shader.PropertyToID("DepthHeight") };
+        static readonly int FarId = Shader.PropertyToID("Far"), LogScaleId = Shader.PropertyToID("LogScale");
+        readonly int[] depthLayout;
+        readonly Vector4 depthEncoding;
+
+        // Every conversion sets its constants: a command buffer's dispatch does not see values set on the shader directly
+        // unless an immediate dispatch happened to upload them first.
+        void SetDepthConstants(CommandBuffer commands)
+        {
+            for (var i = 0; i < DepthLayoutIds.Length; ++i)
+                if (commands != null) commands.SetComputeIntParam(depthConversion, DepthLayoutIds[i], depthLayout[i]);
+                else depthConversion.SetInt(DepthLayoutIds[i], depthLayout[i]);
+            if (commands != null)
+            {
+                commands.SetComputeFloatParam(depthConversion, FarId, depthEncoding.x);
+                commands.SetComputeFloatParam(depthConversion, LogScaleId, depthEncoding.y);
+            }
+            else { depthConversion.SetFloat(FarId, depthEncoding.x); depthConversion.SetFloat(LogScaleId, depthEncoding.y); }
+        }
+
+        // Called as the depth camera renders. The lead, about one and a half frames, spans the time from the camera to the frame's
+        // capture: pipelines record the conversion as the camera starts. Frames before a capture convert until it happens.
+        internal bool WantsDepth(RecordingSession session)
+        {
+            if (depth == null || !session.Ready || session.CaptureEnded || session.Finished) return false;
+            depthCameraFrame = Time.frameCount;
+            var lead = Math.Min(.1, Math.Max(.004, 1.5 * Time.unscaledDeltaTime));
+            return (long)((session.Elapsed + lead) * frameRate) >= nextCaptureFrame;
+        }
 
         // Converts the depth camera's depth texture into this frame's depth plane, right after the camera rendered. A null
         // depthTexture (none yet) or blank records no depth.
@@ -159,7 +186,12 @@ namespace NativeRuntimeRecorder
         internal void RecordDepth(CommandBuffer commands, Camera camera, RenderTargetIdentifier? depthTexture, bool array, bool flipY, Texture remap, bool blank)
         {
             depthFrame = Time.frameCount;
-            if (blank || depthTexture == null) commands.DispatchCompute(depthConversion, blankKernel, depthGroups, 1, 1);
+            SetDepthConstants(commands);
+            if (blank || depthTexture == null)
+            {
+                commands.SetComputeBufferParam(depthConversion, blankKernel, OutputId, pixels);
+                commands.DispatchCompute(depthConversion, blankKernel, depthGroups, 1, 1);
+            }
             else
             {
                 float near = camera.nearClipPlane, far = camera.farClipPlane;

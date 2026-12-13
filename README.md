@@ -7,6 +7,7 @@ Record gameplay video and audio to VP9/Opus WebM files at runtime, in players an
 - **Always-on replay buffer.** Optionally keep the last N seconds encoded on disk and save them at any time, without interrupting a manual recording.
 - **Progressive files.** Manual recordings are written while recording. Fixed 8 MiB parts are sealed as they fill, so they can be uploaded before the recording ends.
 - **Playback.** `RecordingPlayer` plays recordings (VP9/Opus decoded natively on a worker thread) or any format Unity supports into a texture.
+- **Depth and 3D playback (optional).** Record the camera's depth as a small second video beside each recording, and play recordings in 3D: the view turns slightly with the pointer (or a phone's motion), in Unity and in browsers with the `<depth-video>` web component.
 - **Video library.** An optional in-game screen (Ctrl+F9) to watch recordings and see their upload status, also available as an Editor window. It is built on public APIs, so a game can replace it with its own screen.
 - **Optional uploads.** A separate assembly provides resumable, consent-gated uploads to a compatible video service. It is compiled out with one define and does nothing without an API key.
 
@@ -112,6 +113,28 @@ player.Seek(0.5f); player.Pause(); player.Play();
 
 The audio plays through an `AudioSource` added to the same GameObject.
 
+## Depth and 3D playback
+
+**Recording.** `RecordDepth` (off by default; in `RecorderOptions` and on `ScreenRecorder`) also records the depth camera's depth as `Name.depth.webm` beside each `Name.webm`: the same frames, timestamps and keyframes, so the two always cut together and stay in step. The depth camera is `ScreenRecorder.DepthCamera`, or `Camera.main`; it should fill the screen.
+
+- **Cheap.** One small compute dispatch per captured frame converts the depth texture the camera already made, in the same buffer and readback as the color: no extra render pass. URP and the built-in pipeline are asked for the camera's depth texture if nothing else uses it. A second VP9 encoder encodes the depth at `DepthResolutionScale` (0.5) of the screen and `DepthBitsPerPixel` (0.08, at its own size). The depth video is typically a few percent of the recording's size.
+- **Format** (`DepthVideo`): luma only (chroma is constant). 16 means no depth; 32 to 235 is `log(Far / distance) / log(Far / Near)`, so nearer is brighter and every doubling of distance gets the same precision. Distance is the camera's eye depth, clamped to `DepthNear` (0.5) and `DepthFar` (1000) world units, which the depth video's tags record (`DEPTH_FORMAT`, `DEPTH_NEAR`, `DEPTH_FAR`) along with the recording's own tags. Each output pixel keeps the nearest of its samples, so thin foreground edges survive the smaller size.
+- **Views that don't match the camera.** `DepthBlanked = true` records frames without depth (they play flat) without interrupting the recording, for example while a full-screen menu or a differently processed camera view is shown. `DepthRemap` handles a picture distorted after rendering, such as a fisheye lens effect: a small two-channel texture that maps each picture UV to the camera UV it shows, sampled once per depth pixel.
+- **Pipelines.** Built-in (a camera command buffer), URP 17+ with the render graph (a render pass added by the optional `NativeRuntimeRecorder.URP` assembly, which compiles only when URP is installed) and HDRP (after each camera renders).
+
+**Playing in 3D.** `RecordingPlayer` opens a recording's depth video with it (`Open(path)` finds `Name.depth.webm`; `Open(path, depthPath)` takes any path or URL). `HasDepth` tells whether there is one; `Depth3D` (on by default) shows it in 3D; `TiltTarget` is where to turn, -1 to 1 on each axis, such as the pointer over the picture. The video library does this with a **3D** button, shown only for recordings with depth. Straight on, the picture is exactly the video; recordings without depth play as before.
+
+The view is a relief, not a perspective camera, the way Facebook's 3D photos move: the frame stays put while points nearer than `Focus` move against the viewer and farther ones with them, by at most `MaxAngle` degrees over `DepthScale` frame heights of depth. Each pixel finds the surface that lands on it by searching its ray, nearest first; a color-guided filter rebuilds the smaller depth at color resolution, so depth edges follow color edges and compression noise smooths out; and the picture mirrors and blurs beyond its edges, so turning never reveals empty space. All of it is in `DepthViewSettings` (`RecordingPlayer.DepthView`), with the same names and defaults as the web component.
+
+**In browsers.** `Web~` is the `<depth-video>` web component (TypeScript, no dependencies, about 27 KB minified), released as `native-runtime-recorder-depth-video-<version>.tgz` with each [GitHub release](https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases):
+
+```html
+<script type="module" src="depth-video.js"></script>
+<depth-video depth-src="clip.depth.webm"><video controls src="clip.webm"></video></depth-video>
+```
+
+It keeps the wrapped video and its controls as they are, and draws the same view with WebGL 1. The depth video is read whole (it is small), decoded with WebCodecs, and paired with each frame the video presents, at that frame's exact time, so the two cannot drift through seeking, buffering, pausing or looping. Without WebCodecs VP9 or a depth video, it is a plain video. See `Web~/README.md`.
+
 ## Video library
 
 **In game:** add **Native Runtime Recorder › Video Library** (`VideoLibraryComponent`). Ctrl+F9 (configurable) opens a full-screen overlay listing the recordings in `ScreenRecorder.OutputDirectory`, newest first, with a player, seek bar, upload status and progress, the upload consent question, **Refresh** and **Open folder**. Escape, the close button or a click outside closes it. While it is open the cursor is unlocked and shown, then restored. `Open()`, `Close()`, `Toggle()`, `IsOpen` and the `Opened`/`Closed` events let a game pause its input. The overlay is a UI Toolkit panel drawn after your game's UI; like any on-screen UI, it is in the video if you record while it is open.
@@ -164,6 +187,7 @@ All requests send `Authorization: Bearer <api key>` and receive JSON.
 - `POST /api/videos/<sha256>/upload` with `{name, size, clientId, consentVersion: 1, app?}` does the same for a finished file.
 - `PUT …/parts/<n>` uploads an 8 MiB part. Every part except the last is full, and part one is sent last because its headers change until the file is finalized.
 - `POST …/complete` with `{hash, size}` finishes the upload. The response is `{validating: true}` (HTTP 202), and the client polls `POST /api/videos/<sha256>/upload` until it returns `{complete: true, size}`. HTTP 415 means rejected; its body `{error, reason, detail}` gives a reason code and a readable explanation, which the uploader keeps and shows.
+- A depth video uploads after its recording is complete, by its own hash, with `depthOf: <recording sha256>` in the `upload` body, through the same parts and completion. Its recording's status becomes Synced only when both are; a rejected depth video leaves the recording shared without 3D. Services that do not know `depthOf` simply store another file.
 
 ## Platforms
 
@@ -186,6 +210,8 @@ bash Native~/build.sh linux-x64        # windows-x64, windows-arm64, android-arm
 The script downloads pinned libvpx 1.15.2, Opus 1.5.2 and libwebm sources and links them statically.
 
 ## Tests
+
+The web component's tests (`cd Web~ && npm install && npm run build && npm test`) drive Chrome with Playwright; `test/make-fixtures.sh` (ffmpeg) remakes their videos.
 
 Add the package to `testables` in `Packages/manifest.json`, then run the `NativeRuntimeRecorder.Tests.Editor` (EditMode) and `NativeRuntimeRecorder.Tests.Runtime` / `NativeRuntimeRecorder.Tests.Upload` / `NativeRuntimeRecorder.Tests.UI` (PlayMode) assemblies. Every test fails if it logs a warning or error. The PlayMode tests and the Scene view test need a rendering Editor, so run them without `-batchmode`. In batch mode `WaitForEndOfFrame` never resumes and Scene views never draw, and the Scene view test reports itself as ignored.
 

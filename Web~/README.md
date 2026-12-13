@@ -1,0 +1,51 @@
+# &lt;depth-video&gt;
+
+Plays [Native Runtime Recorder](https://github.com/TrevorSundberg/NativeRuntimeRecorder) recordings in 3D in the browser: with a recording's depth video (`Name.depth.webm`), the picture turns slightly with the pointer or with a phone's motion, like a 3D photo. Without one, it is an ordinary video. No dependencies; WebGL 1 and WebCodecs; about 27 KB minified.
+
+```html
+<script type="module" src="depth-video.js"></script>
+
+<!-- Wrap your own video: it and its controls stay exactly as they are. -->
+<depth-video depth-src="clip.depth.webm">
+  <video controls playsinline src="clip.webm"></video>
+</depth-video>
+
+<!-- Or let the element make the video; depth-src="auto" looks for Name.depth.webm beside Name.webm. -->
+<depth-video src="clip.webm" depth-src="auto" controls></depth-video>
+```
+
+Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.0/native-runtime-recorder-depth-video-2.1.0.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
+
+## Behaviour
+
+- **Straight on, the picture is the video itself.** Only while turned does a canvas behind the video draw the view, with the video's own picture moved out of sight, so its controls, events and styling are untouched. In the video's native fullscreen, it plays flat.
+- **A 3D button** (top left of the picture, `::part(toggle)`), on by default, appears only when the depth video loaded. `no-toggle` hides it; `3d="off"` starts flat.
+- **Exact sync.** The depth video is fetched whole (a few percent of the recording) and decoded with WebCodecs frame by frame as the video presents its frames, paired by each frame's exact media time (`requestVideoFrameCallback`). It has no clock of its own, so seeking, buffering, pausing and looping cannot put it out of step; a frame is drawn only with its own depth.
+- **Fallbacks.** No depth video, an unknown depth format, no WebCodecs VP9 or no WebGL: a plain video, and the reason in the console (info level).
+- **Input.** The mouse over the picture turns the view, and leaving returns it straight on. Phones and tablets turn with the device relative to how it is held (iOS asks for motion access on the first tap). `tiltTarget = [x, y]` (-1 to 1, +x right, +y up) takes over; `null` hands back.
+
+## Settings
+
+Attributes, or `element.configure({...})`. The same names, defaults and math as the Unity player's `DepthViewSettings`.
+
+| Attribute | Default | |
+| --- | --- | --- |
+| `max-angle` | 4 | Degrees the view turns at full tilt. |
+| `depth-scale` | 0.5 | Thickness of the scene, in frame heights, between the nearest and farthest depth. 0 is flat. |
+| `focus` | 0.5 | The depth that stays still: 0 far, 1 near. |
+| `smoothing` | 0.12 | Seconds to settle on the pointer. |
+| `edge-blur` | 2 | Blur beyond the frame's edge, per distance outside it. |
+| `filter-radius` | 1 | Spacing, in depth pixels, of the color-guided filter that cleans up depth compression. |
+| `color-weight` | 50 | How strongly color edges keep depth from blending across them. |
+| `max-steps` | 24 | Most depth steps searched per pixel. |
+| `tilt-range` | 20 | Degrees of device rotation for full tilt. |
+
+Events: `depthchange` (the depth video loaded or went away; see `hasDepth`) and `depth3dchange` (`depth3D`).
+
+## Develop
+
+```sh
+npm install
+npm run build   # dist/depth-video.js, .min.js and types
+npm test        # Chrome through playwright-core (CHROME=path to choose a browser); test/make-fixtures.sh remakes the test videos with ffmpeg
+```

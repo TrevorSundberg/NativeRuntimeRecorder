@@ -269,7 +269,10 @@ API int nrr_depth(Recorder *r, int width, int height, int kbps, int threads, con
   cfg.g_timebase.num = 1;
   cfg.g_timebase.den = 1000000;
   cfg.g_lag_in_frames = 0;
-  cfg.rc_end_usage = s.rate_control == 0 ? VPX_CBR : s.rate_control == 1 ? VPX_VBR : VPX_CQ;
+  // Always constant bitrate, tuned for screen content below: VBR and CQ add keyframes at scene changes, and plain
+  // realtime CBR starves a frame that jumps (16 to 176 across a flat wall), then skips its blocks as static once the
+  // picture holds still, so the depth stays wrong for seconds. Screen tuning corrects such flat regions at once.
+  cfg.rc_end_usage = VPX_CBR;
   cfg.rc_target_bitrate = kbps;
   cfg.rc_min_quantizer = s.min_quantizer;
   cfg.rc_max_quantizer = s.max_quantizer;
@@ -279,8 +282,8 @@ API int nrr_depth(Recorder *r, int width, int height, int kbps, int threads, con
     return r->Fail("Could not create the depth encoder.");
   depth->initialized = true;
   if (vpx_codec_control(&depth->codec, VP8E_SET_CPUUSED, s.speed) != VPX_CODEC_OK ||
-      (s.rate_control == 2 && vpx_codec_control(&depth->codec, VP8E_SET_CQ_LEVEL, s.quality) != VPX_CODEC_OK) ||
       vpx_codec_control(&depth->codec, VP9E_SET_ROW_MT, 1) != VPX_CODEC_OK ||
+      vpx_codec_control(&depth->codec, VP9E_SET_TUNE_CONTENT, VP9E_CONTENT_SCREEN) != VPX_CODEC_OK ||
       vpx_codec_control(&depth->codec, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709) != VPX_CODEC_OK)
     return r->Fail("Could not configure the depth encoder.");
   depth->chroma.assign(static_cast<size_t>(((width + 7) & ~7) / 2) * (((height + 1) & ~1) / 2), 128);
@@ -326,7 +329,8 @@ API int nrr_video(Recorder *r, unsigned char *i420, int64_t microseconds, int du
       return r->Fail(vpx_codec_error(&d.codec));
     bool depth_key = false;
     Collect(&d.codec, r->depth_packets, depth_key);
-    if (depth_key != key)
+    // Every color keyframe must be a depth keyframe (cuts start there); an extra depth keyframe is harmless.
+    if (key && !depth_key)
       return r->Fail("The depth video's keyframes no longer match the color video's.");
   }
   r->video_watermark = static_cast<uint64_t>(microseconds) * 1000;
