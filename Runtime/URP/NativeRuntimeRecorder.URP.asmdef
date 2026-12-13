@@ -1,0 +1,26 @@
+{
+    "name": "NativeRuntimeRecorder.URP",
+    "rootNamespace": "NativeRuntimeRecorder.Universal",
+    "references": [
+        "NativeRuntimeRecorder",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Universal.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "NRR_URP"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.render-pipelines.universal",
+            "expression": "17.0.0",
+            "define": "NRR_URP"
+        }
+    ],
+    "noEngineReferences": false
+}

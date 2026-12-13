@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using Unity.Profiling;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace NativeRuntimeRecorder
 {
@@ -131,6 +132,38 @@ namespace NativeRuntimeRecorder
         /// <summary>Overrides the pointer position (screen pixels, bottom-left origin); null hides it.</summary>
         public Func<Vector2?> CursorPosition { get; set; }
 
+        /// <summary>
+        /// Also records <see cref="DepthCamera"/>'s depth buffer as a depth video beside each recording (see <see cref="DepthVideo"/>),
+        /// for 3D playback. Off by default; applies when the next buffer starts. The depth is converted by one small compute
+        /// dispatch at the end of the camera's rendering and shares the color frame's readback; URP cameras get their depth
+        /// texture turned on, built-in cameras their depth texture mode.
+        /// </summary>
+        public bool RecordDepth { get; set; }
+        /// <summary>Depth video size relative to the recording, 0.1-1.</summary>
+        public float DepthResolutionScale { get; set; } = DepthDefaults.ResolutionScale;
+        /// <summary>Depth video bits for each of its pixels in each frame.</summary>
+        public float DepthBitsPerPixel { get; set; } = DepthDefaults.BitsPerPixel;
+        /// <summary>The distances (world units) recorded as nearest and farthest; see <see cref="DepthVideo"/>.</summary>
+        public float DepthNear { get; set; } = DepthDefaults.Near;
+        public float DepthFar { get; set; } = DepthDefaults.Far;
+        /// <summary>The camera whose depth is recorded; null uses <see cref="Camera.main"/>. It should fill the screen.</summary>
+        public Camera DepthCamera { get; set; }
+        /// <summary>
+        /// While true, frames are recorded with no depth (players show them flat) without interrupting the recording: for views
+        /// whose picture does not match the camera's depth, such as a full-screen menu or a camera feed with its own effects.
+        /// </summary>
+        public bool DepthBlanked { get; set; }
+        /// <summary>
+        /// For a picture distorted after rendering (such as a fisheye lens post effect): a texture (two channels, such as RGHalf)
+        /// holding, for each picture UV, the depth camera UV it shows. Bilinear filtering applies, so a small texture suffices.
+        /// Values outside 0-1 record no depth. Null records the depth buffer as is. Build it once whenever the lens changes;
+        /// recording samples it once per depth pixel, with no extra render pass.
+        /// </summary>
+        public Texture DepthRemap { get; set; }
+        /// <summary>The current depth video's size, 0 when idle or not recording depth.</summary>
+        public int DepthWidth { get; private set; }
+        public int DepthHeight { get; private set; }
+
         public bool IsBusy => session != null || finalizing.Count > 0;
         public bool IsRecording => session != null && session.ManualRecording && !session.Stopping && !session.Finished;
         public bool IsFinalizing => finalizing.Count > 0 || session != null && (session.PendingExports > 0 || session.Stopping) && !session.Finished;
@@ -159,6 +192,8 @@ namespace NativeRuntimeRecorder
             FilePrefix = Application.productName;
             DontDestroyOnLoad(gameObject);
             Application.wantsToQuit += WantsToQuit;
+            RenderPipelineManager.endCameraRendering += CameraRendered;
+            Camera.onPreCull += CameraPreCull;
             StartCoroutine(CaptureFrames());
             Created?.Invoke(this);
         }
@@ -180,6 +215,8 @@ namespace NativeRuntimeRecorder
             VideoMinQuantizer = settings.VideoMinQuantizer; VideoMaxQuantizer = settings.VideoMaxQuantizer;
             EncoderSpeed = settings.EncoderSpeed; KeyframeIntervalSeconds = settings.KeyframeIntervalSeconds;
             AudioKbps = settings.AudioKbps; AudioComplexity = settings.AudioComplexity;
+            RecordDepth = settings.RecordDepth; DepthResolutionScale = settings.DepthResolutionScale; DepthBitsPerPixel = settings.DepthBitsPerPixel;
+            DepthNear = settings.DepthNear; DepthFar = settings.DepthFar;
             TargetFrameRate = settings.TargetFrameRate; DisableVSync = settings.DisableVSync; RunInBackground = settings.RunInBackground;
         }
 
@@ -255,11 +292,13 @@ namespace NativeRuntimeRecorder
             Width = Screen.width; Height = Screen.height; VideoKbps = kbps;
             var encoding = Encoding;
             encoding.Validate();
-            capture = new RecordingCapture(Width, Height, FrameRate);
+            var depth = RecordDepth ? DepthFormat(Width, Height) : null;
+            DepthWidth = depth?.Width ?? 0; DepthHeight = depth?.Height ?? 0;
+            capture = new RecordingCapture(Width, Height, FrameRate, depth);
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
             bufferTags = new List<KeyValuePair<string, string>>(Tags).ToArray();
             session = new RecordingSession(Path.Combine(scratch, $"buffer-{Guid.NewGuid():N}"), scratch, Width, Height, FrameRate, kbps, EncoderThreads,
-                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, bufferTags, MinimumFrameRate, encoding);
+                AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, bufferTags, MinimumFrameRate, encoding, depth);
             RestorePacing();
             ApplyPacing();
             // Search again so the listener's tap feeds this buffer.
@@ -419,6 +458,76 @@ namespace NativeRuntimeRecorder
             return false;
         }
 
+        DepthFormat DepthFormat(int width, int height)
+        {
+            if (!(DepthResolutionScale >= .1f && DepthResolutionScale <= 1) || !(DepthNear > 0 && DepthFar > DepthNear * 1.01f))
+                throw new ArgumentOutOfRangeException(nameof(DepthResolutionScale), "Use a depth resolution scale from 0.1 to 1 and 0 < DepthNear < DepthFar.");
+            int depthWidth = Math.Max(16, Mathf.RoundToInt(width * DepthResolutionScale)), depthHeight = Math.Max(16, Mathf.RoundToInt(height * DepthResolutionScale));
+            return new DepthFormat
+            {
+                Width = depthWidth, Height = depthHeight, Near = DepthNear, Far = DepthFar,
+                Kbps = RecordingSession.Kbps(DepthBitsPerPixel, depthWidth, depthHeight, FrameRate),
+            };
+        }
+
+        static readonly int CameraDepthTextureId = Shader.PropertyToID("_CameraDepthTexture");
+
+        // Set by a render pipeline integration that converts depth inside the camera's own rendering (URP's, in
+        // NativeRuntimeRecorder.URP): its pipeline's cameras then skip the end-of-camera conversion.
+        internal static bool PipelineConvertsDepth;
+
+        // The depth camera, on frames that will be captured.
+        internal bool WantsDepthFrom(Camera camera) =>
+            session != null && capture != null && capture.HasDepth && camera.cameraType == CameraType.Game &&
+            camera == (DepthCamera != null ? DepthCamera : Camera.main) && capture.WantsDepth(session);
+
+        // For a pipeline integration: converts the depth texture with the camera's other rendering commands.
+        internal void ConvertDepth(CommandBuffer commands, Camera camera, RenderTargetIdentifier depthTexture, bool array)
+        {
+            if (capture != null && capture.HasDepth) capture.RecordDepth(commands, camera, depthTexture, array, false, DepthRemap, DepthBlanked);
+        }
+
+        // Scriptable pipelines without their own integration (HDRP): each camera reports here after it renders, and the depth
+        // camera, on frames that will be captured, converts the depth texture the pipeline left bound.
+        void CameraRendered(ScriptableRenderContext context, Camera camera)
+        {
+            if (PipelineConvertsDepth || !WantsDepthFrom(camera)) return;
+            var texture = Shader.GetGlobalTexture(CameraDepthTextureId);
+            if (texture != null && texture.dimension != TextureDimension.Tex2D && texture.dimension != TextureDimension.Tex2DArray) texture = null;
+            capture.ConvertDepth(camera, texture, false, DepthRemap, DepthBlanked, context);
+        }
+
+        CommandBuffer builtinDepth;
+        Camera builtinDepthCamera;
+
+        // The built-in pipeline: the depth camera's own command buffer, run after everything it renders, holds the conversion
+        // on frames that will be captured and nothing on others. The camera makes its depth texture once asked to.
+        void CameraPreCull(Camera camera)
+        {
+            if (!WantsDepthFrom(camera))
+            {
+                if (camera == builtinDepthCamera) builtinDepth.Clear();
+                return;
+            }
+            if (builtinDepthCamera != camera)
+            {
+                DetachBuiltinDepth();
+                builtinDepth ??= new CommandBuffer { name = "Record depth" };
+                camera.AddCommandBuffer(CameraEvent.AfterEverything, builtinDepth);
+                builtinDepthCamera = camera;
+            }
+            camera.depthTextureMode |= DepthTextureMode.Depth;
+            builtinDepth.Clear();
+            capture.RecordDepth(builtinDepth, camera, new RenderTargetIdentifier(BuiltinRenderTextureType.Depth), false, false, DepthRemap, DepthBlanked);
+        }
+
+        void DetachBuiltinDepth()
+        {
+            if (builtinDepthCamera != null) builtinDepthCamera.RemoveCommandBuffer(CameraEvent.AfterEverything, builtinDepth);
+            builtinDepthCamera = null;
+            builtinDepth?.Clear();
+        }
+
         (int, int) lastScreen;
         double screenChangedAt;
         KeyValuePair<string, string>[] bufferTags;
@@ -446,7 +555,8 @@ namespace NativeRuntimeRecorder
         void ReleaseSession()
         {
             RestorePacing();
-            Width = Height = VideoKbps = 0;
+            DetachBuiltinDepth();
+            Width = Height = VideoKbps = DepthWidth = DepthHeight = 0;
             if (audioTap != null) audioTap.Session = null;
             session.Dispose();
             session = null;
@@ -457,6 +567,10 @@ namespace NativeRuntimeRecorder
         void OnDestroy()
         {
             Application.wantsToQuit -= WantsToQuit;
+            RenderPipelineManager.endCameraRendering -= CameraRendered;
+            Camera.onPreCull -= CameraPreCull;
+            DetachBuiltinDepth();
+            builtinDepth?.Release(); builtinDepth = null;
             if (session != null) ReleaseSession();
             foreach (var (stopped, stoppedCapture) in finalizing) { stopped.Dispose(); stoppedCapture.Dispose(); }
             finalizing.Clear();

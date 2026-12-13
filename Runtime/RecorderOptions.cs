@@ -54,6 +54,20 @@ namespace NativeRuntimeRecorder
         [Range(0, 10), Tooltip("Opus complexity: higher is better quality for more CPU.")]
         public int AudioComplexity = EncoderSettings.DefaultAudioComplexity;
 
+        [Header("Depth (a second, smaller video for 3D playback; see DepthVideo)")]
+        [Tooltip("Also record the depth camera's depth buffer as Name.depth.webm beside each recording, for 3D playback. " +
+            "Applies when the next buffer starts.")]
+        public bool RecordDepth;
+        [Range(.1f, 1), Tooltip("Depth video size relative to the recording. Playback sharpens its edges from the color video.")]
+        public float DepthResolutionScale = DepthDefaults.ResolutionScale;
+        [Range(.01f, 1), Tooltip("Depth video bits for each of its pixels in each frame. Depth is smooth, so it needs far fewer than color.")]
+        public float DepthBitsPerPixel = DepthDefaults.BitsPerPixel;
+        [Min(.001f), Tooltip("Distance (world units) recorded as nearest; anything nearer looks this near.")]
+        public float DepthNear = DepthDefaults.Near;
+        [Min(.01f), Tooltip("Distance recorded as farthest; anything farther (and the sky) looks this far. Each doubling of " +
+            "distance between Near and Far gets the same depth precision.")]
+        public float DepthFar = DepthDefaults.Far;
+
         [Header("Frame pacing (off by default; project settings are restored afterwards)")]
         [Min(0), Tooltip("While recording, set Application.targetFrameRate to this. 0 leaves the project's setting alone.")]
         public int TargetFrameRate;

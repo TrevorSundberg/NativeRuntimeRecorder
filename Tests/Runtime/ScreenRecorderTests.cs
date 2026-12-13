@@ -225,6 +225,179 @@ namespace NativeRuntimeRecorder.Tests
             }
         }
 
+        // Depth of the camera's own view in every pipeline: a wall across the top half 4.5 m away, nothing below. Blanking
+        // part way through records no depth without interrupting the recording.
+        [UnityTest, Timeout(90000)]
+        public IEnumerator DepthVideoRecordsTheCameraDepthUprightAndBlanksOnRequest()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            scene = new GameObject("Depth fixture", typeof(Camera), typeof(AudioListener));
+            var camera = scene.GetComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            camera.fieldOfView = 60;
+            camera.nearClipPlane = .3f; camera.farClipPlane = 1000;
+            var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            wall.transform.SetParent(scene.transform);
+            wall.transform.position = new Vector3(0, 1.5f, 5);
+            wall.transform.localScale = new Vector3(40, 3, 1);
+            var recorder = ScreenRecorder.Instance;
+            recorder.RecordDepth = true;
+            recorder.DepthCamera = camera;
+            string saved = null, failed = null;
+            recorder.Saved += path => saved = path;
+            recorder.Failed += message => failed = message;
+            var path = TestPath("depth");
+            Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
+            Assert.That((recorder.DepthWidth, recorder.DepthHeight), Is.EqualTo((Mathf.RoundToInt(Screen.width * .5f), Mathf.RoundToInt(Screen.height * .5f))));
+            var start = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - start < 1.5f) yield return null;
+            recorder.DepthBlanked = true;
+            while (Time.realtimeSinceStartup - start < 2.5f) yield return null;
+            var blankedAt = Time.realtimeSinceStartup - start;
+            recorder.StopRecording();
+            while (saved == null && failed == null && Time.realtimeSinceStartup - start < 40) yield return null;
+            Assert.That(failed, Is.Null);
+            Assert.That(recorder.ReadbackErrors, Is.Zero);
+            var depthPath = DepthVideo.Find(saved);
+            Assert.That(depthPath, Is.Not.Null);
+            Assert.That(RecordingTags.Read(depthPath), Does.Contain(new KeyValuePair<string, string>(DepthVideo.NearTag, "0.5")));
+
+            using (var playback = new WebMPlayback(saved, depthPath))
+            {
+                while (!playback.Ready && playback.Error == null && Time.realtimeSinceStartup - start < 60) yield return null;
+                Assert.That(playback.Error, Is.Null);
+                Assert.That(playback.DepthError, Is.Null);
+                Assert.That(playback.HasDepth, Is.True);
+                int width = playback.DepthWidth, height = playback.DepthHeight;
+                var y = new Texture2D(playback.Width, playback.Height, TextureFormat.R8, false, true);
+                var u = new Texture2D((playback.Width + 1) / 2, (playback.Height + 1) / 2, TextureFormat.R8, false, true);
+                var v = new Texture2D(u.width, u.height, TextureFormat.R8, false, true);
+                var d = new Texture2D(width, height, TextureFormat.R8, false, true);
+                try
+                {
+                    playback.Seek(1);
+                    var waited = Time.realtimeSinceStartup;
+                    while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
+                    var depth = d.GetPixelData<byte>(0);
+                    // Rows are top-down. Eye depth 4.5 m: 32 + 203 * log(1000 / 4.5) / log(1000 / 0.5).
+                    var expected = 32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000);
+                    Assert.That(depth[height / 4 * width + width / 2], Is.EqualTo(expected).Within(5), "The wall, in the top half.");
+                    Assert.That(depth[height * 3 / 4 * width + width / 2], Is.EqualTo(DepthVideo.FarLuma).Within(4), "Nothing below: as far as recorded.");
+                    Assert.That(depth[height / 4 * width + width / 8], Is.EqualTo(32 + 203 * Mathf.Log(1000 / 4.5f) / Mathf.Log(2000)).Within(5),
+                        "Eye depth, not distance: the same across the wall.");
+
+                    playback.Seek(blankedAt - .2);
+                    waited = Time.realtimeSinceStartup;
+                    while (!playback.Upload(y, u, v, d) && Time.realtimeSinceStartup - waited < 5) yield return null;
+                    depth = d.GetPixelData<byte>(0);
+                    Assert.That(depth[height / 4 * width + width / 2], Is.EqualTo(DepthVideo.NoDepthLuma).Within(4), "Blanked frames have no depth.");
+                    Assert.That(depth[height * 3 / 4 * width + width / 2], Is.EqualTo(DepthVideo.NoDepthLuma).Within(4));
+                }
+                finally { Object.Destroy(y); Object.Destroy(u); Object.Destroy(v); Object.Destroy(d); }
+            }
+            File.Delete(saved);
+            File.Delete(depthPath);
+        }
+
+        static Color32[] Pixels(Texture texture)
+        {
+            var target = (RenderTexture)texture;
+            var previous = RenderTexture.active;
+            RenderTexture.active = target;
+            var copy = new Texture2D(target.width, target.height, TextureFormat.RGBA32, false);
+            copy.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
+            RenderTexture.active = previous;
+            var pixels = copy.GetPixels32();
+            Object.Destroy(copy);
+            return pixels;
+        }
+
+        static int Differences(Color32[] a, Color32[] b)
+        {
+            var count = 0;
+            for (var i = 0; i < a.Length; ++i)
+                if (Mathf.Abs(a[i].r - b[i].r) + Mathf.Abs(a[i].g - b[i].g) + Mathf.Abs(a[i].b - b[i].b) > 6) ++count;
+            return count;
+        }
+
+        // The player opens a recording's depth video with it. Straight on, the 3D view is exactly the flat picture; turned,
+        // the near wall moves against the far background; with 3D off it is flat again.
+        [UnityTest, Timeout(90000)]
+        public IEnumerator PlayerShowsDepthIn3DAndExactlyFlatStraightOn()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            scene = new GameObject("Depth fixture", typeof(Camera), typeof(AudioListener));
+            var camera = scene.GetComponent<Camera>();
+            camera.tag = "MainCamera";
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = new Color(.2f, .4f, .9f);
+            // HDRP draws its sky unless told to clear to the camera's color.
+            var hdCamera = camera.GetComponent("HDAdditionalCameraData");
+            if (hdCamera != null)
+            {
+                var mode = hdCamera.GetType().GetField("clearColorMode");
+                mode.SetValue(hdCamera, System.Enum.ToObject(mode.FieldType, 1));
+                hdCamera.GetType().GetField("backgroundColorHDR").SetValue(hdCamera, camera.backgroundColor);
+            }
+            var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            wall.transform.SetParent(scene.transform);
+            wall.transform.position = new Vector3(0, 0, 4);
+            wall.transform.localScale = new Vector3(1.5f, 1.5f, .2f);
+            var recorder = ScreenRecorder.Instance;
+            recorder.RecordDepth = true;
+            string saved = null, failed = null;
+            recorder.Saved += path => saved = path;
+            recorder.Failed += message => failed = message;
+            Assert.That(recorder.StartRecordingTo(TestPath("player-depth")), Is.True, recorder.LastError);
+            var start = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - start < 1.2f) yield return null;
+            recorder.StopRecording();
+            while (saved == null && failed == null && Time.realtimeSinceStartup - start < 30) yield return null;
+            Assert.That(failed, Is.Null);
+
+            var player = new GameObject("Player").AddComponent<RecordingPlayer>();
+            player.transform.SetParent(scene.transform);
+            player.Autoplay = false;
+            player.DepthView.Smoothing = 0;
+            player.Open(saved);
+            while (!player.Prepared && player.LastError == null && Time.realtimeSinceStartup - start < 50) yield return null;
+            Assert.That(player.LastError, Is.Null);
+            Assert.That(player.HasDepth, Is.True);
+            Assert.That(player.Depth3D, Is.True, "3D is on by default.");
+            player.CurrentTime = .8;
+            for (var i = 0; i < 20; ++i) yield return null;
+
+            var straight = Pixels(player.Texture);
+            player.Depth3D = false;
+            yield return null; yield return null;
+            var flat = Pixels(player.Texture);
+            Assert.That(Differences(straight, flat), Is.Zero, "Straight on, the 3D view is the video itself.");
+
+            player.Depth3D = true;
+            player.TiltTarget = new Vector2(1, 0);
+            yield return null; yield return null;
+            Assert.That(player.Tilt, Is.EqualTo(new Vector2(1, 0)));
+            var turned = Pixels(player.Texture);
+            var changed = Differences(turned, flat);
+            Assert.That(changed, Is.GreaterThan(straight.Length / 500), "Turning moves the wall against the background.");
+            Assert.That(changed, Is.LessThan(straight.Length / 4), "Only around the wall's edges.");
+            int Dark(Color32[] pixels) { var dark = 0; foreach (var pixel in pixels) if (pixel.r + pixel.g + pixel.b < 10) ++dark; return dark; }
+            Assert.That(Dark(turned), Is.LessThanOrEqualTo(Dark(flat) + straight.Length / 200), "Turning never reveals an empty edge.");
+
+            player.DepthView.MaxAngle = 0;
+            yield return null; yield return null;
+            Assert.That(Differences(Pixels(player.Texture), flat), Is.Zero, "No angle is flat.");
+            player.DepthView.MaxAngle = DepthViewSettings.Defaults.MaxAngle;
+            player.Depth3D = false;
+            yield return null; yield return null;
+            Assert.That(Differences(Pixels(player.Texture), flat), Is.Zero, "3D off is flat.");
+            player.Close();
+            File.Delete(saved);
+            File.Delete(DepthVideo.PathFor(saved));
+        }
+
         [UnityTest, Timeout(60000)]
         public IEnumerator AlwaysRecordingSavesRecentHistoryWithoutStopping()
         {

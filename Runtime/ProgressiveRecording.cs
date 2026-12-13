@@ -20,10 +20,14 @@ namespace NativeRuntimeRecorder
         /// <summary>The metadata tags written into the file.</summary>
         public IReadOnlyList<KeyValuePair<string, string>> Tags { get; }
 
-        internal ProgressiveRecording(string path, IReadOnlyList<KeyValuePair<string, string>> tags)
+        /// <summary>The depth video written beside it (see <see cref="DepthVideo"/>), or null. It is complete when <see cref="IsCompleted"/> is.</summary>
+        public string DepthPath { get; }
+
+        internal ProgressiveRecording(string path, IReadOnlyList<KeyValuePair<string, string>> tags, string depthPath = null)
         {
             Path = path;
             Tags = tags;
+            DepthPath = depthPath;
         }
 
         /// <summary>Bytes of <see cref="PartialPath"/> that are final. Any thread.</summary>

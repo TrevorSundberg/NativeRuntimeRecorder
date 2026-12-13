@@ -42,6 +42,9 @@ namespace NativeRuntimeRecorder.Tests
             internal readonly ManualResetEventSlim PartGate = new(true);
             internal readonly ConcurrentQueue<string> Checked = new();
             internal readonly ConcurrentDictionary<string, long> Stored = new();
+            // Depth video uploads: their hash, and the recording each names.
+            internal readonly ConcurrentDictionary<string, string> DepthOf = new();
+            internal readonly ConcurrentQueue<string> Completed = new();
             internal int MissingProgressive, NotFound;
             internal long CompletedSize;
             readonly Stopwatch clock = Stopwatch.StartNew();
@@ -98,6 +101,8 @@ namespace NativeRuntimeRecorder.Tests
                     // Starts a finished file's upload, or reports what became of it.
                     var hash = match.Groups[2].Value;
                     Checked.Enqueue(hash);
+                    var depthOf = Regex.Match(Encoding.UTF8.GetString(body), "\"depthOf\":\"([a-f0-9]{64})\"");
+                    if (depthOf.Success) DepthOf[hash] = depthOf.Groups[1].Value;
                     if (Rejection != null) Reply(context, 415, Rejection);
                     else if (Stored.TryGetValue(hash, out var size))
                         Reply(context, Validated ? 200 : 202, Validated ? "{\"complete\":true,\"size\":" + size + "}" : "{\"validating\":true,\"size\":" + size + "}");
@@ -123,6 +128,7 @@ namespace NativeRuntimeRecorder.Tests
                     CompletedHash = Regex.Match(json, "\"hash\":\"([a-f0-9]{64})\"").Groups[1].Value;
                     CompletedSize = long.Parse(Regex.Match(json, "\"size\":([0-9]+)").Groups[1].Value);
                     Stored[CompletedHash] = CompletedSize;
+                    Completed.Enqueue(CompletedHash);
                     Reply(context, 202, "{\"validating\":true,\"size\":" + CompletedSize + "}");
                 }
             }
@@ -228,6 +234,49 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(Encoding.ASCII.GetString(file), Does.Contain("RECORDING_APP").And.Contain("test-app_1.0")
                 .And.Contain(RecordingUploader.KeyTag).And.Contain(fingerprint).And.Not.Contain("test-key"));
             Assert.That(RecordingLibrary.Sharing, Is.SameAs(uploader));
+            Directory.Delete(directory, true);
+        }
+
+        // A recording's depth video is part of its entry: it uploads after the recording itself, naming it, and only then is
+        // the entry synced. The library and uploader list the recording alone.
+        [UnityTest, Timeout(120000)]
+        public IEnumerator DepthVideoUploadsWithItsRecordingAsOneEntry()
+        {
+            if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
+            service = new FakeService();
+            directory = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", "upload-" + Guid.NewGuid().ToString("N"));
+            scene = new GameObject("Upload fixture", typeof(Camera), typeof(AudioListener));
+            scene.tag = "MainCamera";
+            var recorder = ScreenRecorder.Instance;
+            recorder.OutputDirectory = directory;
+            recorder.RecordDepth = true;
+            var uploader = RecordingUploader.Instance;
+            uploader.Configure(service.Origin, "test-key", "test-app_1.0", requireConsent: false);
+            var saved = new System.Collections.Generic.List<string>();
+            recorder.Saved += saved.Add;
+            yield return Record(recorder, Path.Combine(directory, "deep.webm"), saved);
+            var depthPath = DepthVideo.PathFor(saved[0]);
+            Assert.That(File.Exists(depthPath), Is.True);
+
+            yield return WaitFor(() => uploader.Recordings.Any(value => value.Path == saved[0]), 10);
+            var entry = uploader.Recordings.First(value => value.Path == saved[0]);
+            Assert.That(entry.DepthPath, Is.EqualTo(depthPath));
+            yield return WaitFor(() => entry.State is UploadState.Synced or UploadState.Rejected or UploadState.WaitingToRetry, 60);
+            Assert.That(entry.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
+            Assert.That(uploader.Recordings.Count(value => value.Path.StartsWith(directory)), Is.EqualTo(1), "The depth video has no entry of its own.");
+            string depthHash;
+            using (var stream = File.OpenRead(depthPath)) depthHash = RecordingUploader.Hash(stream, default);
+            Assert.That(service.DepthOf.TryGetValue(depthHash, out var owner), Is.True, "The depth video was uploaded by its hash.");
+            Assert.That(owner, Is.EqualTo(entry.Hash), "It names its recording.");
+            Assert.That(service.Stored[depthHash], Is.EqualTo(new FileInfo(depthPath).Length));
+            Assert.That(service.Completed.ToArray(), Is.EqualTo(new[] { entry.Hash, depthHash }), "The recording completes first.");
+            Assert.That(service.Errors, Is.Empty);
+
+            var library = new RecordingLibrary(directory);
+            library.Refresh();
+            yield return WaitFor(() => library.Recordings.Count > 0, 10);
+            Assert.That(library.Recordings.Select(value => value.Path), Is.EqualTo(new[] { saved[0] }));
+            Assert.That(library.Recordings[0].DepthPath, Is.EqualTo(depthPath));
             Directory.Delete(directory, true);
         }
 

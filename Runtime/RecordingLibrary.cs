@@ -14,6 +14,8 @@ namespace NativeRuntimeRecorder
         public DateTime Modified { get; internal set; }
         /// <summary>The file is still being written by a recording in progress.</summary>
         public bool InProgress { get; internal set; }
+        /// <summary>Its depth video (see <see cref="DepthVideo"/>), or null when it has none.</summary>
+        public string DepthPath { get; internal set; }
     }
 
     /// <summary>Where a recording is in cloud sharing.</summary>
@@ -128,11 +130,14 @@ namespace NativeRuntimeRecorder
                 var recording = recorder != null && recorder.IsRecording ? recorder.LastPath : null;
                 foreach (var path in System.IO.Directory.GetFiles(directory, "*.webm"))
                 {
+                    // A depth video belongs to the recording beside it.
+                    if (DepthVideo.IsDepthPath(path)) continue;
                     var info = new FileInfo(path);
                     found.Add(new RecordingFile
                     {
                         Path = info.FullName, Name = info.Name, Size = info.Length, Modified = info.LastWriteTime,
                         InProgress = string.Equals(info.FullName, recording, StringComparison.OrdinalIgnoreCase),
+                        DepthPath = DepthVideo.Find(info.FullName),
                     });
                 }
                 found.Sort((a, b) => b.Modified != a.Modified ? b.Modified.CompareTo(a.Modified) : string.CompareOrdinal(a.Name, b.Name));
@@ -148,7 +153,8 @@ namespace NativeRuntimeRecorder
             if (found.Count != recordings.Count) return false;
             for (var i = 0; i < found.Count; ++i)
                 if (found[i].Path != recordings[i].Path || found[i].Size != recordings[i].Size ||
-                    found[i].Modified != recordings[i].Modified || found[i].InProgress != recordings[i].InProgress) return false;
+                    found[i].Modified != recordings[i].Modified || found[i].InProgress != recordings[i].InProgress ||
+                    found[i].DepthPath != recordings[i].DepthPath) return false;
             return true;
         }
 

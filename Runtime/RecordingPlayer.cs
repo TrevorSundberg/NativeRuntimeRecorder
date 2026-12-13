@@ -16,6 +16,9 @@ namespace NativeRuntimeRecorder
     {
         [SerializeField] bool autoplay = true, loop = true, muted;
         [SerializeField, Range(0, 1)] float volume = 1;
+        [Tooltip("Show recordings that have a depth video in 3D, turning with TiltTarget.")]
+        [SerializeField] bool depth3D = true;
+        [SerializeField] DepthViewSettings depthView = new();
 
         /// <summary>Raised when playback state, duration or position (in 0.5% steps) changes.</summary>
         public event Action Changed;
@@ -23,10 +26,22 @@ namespace NativeRuntimeRecorder
         AudioSource audioSource;
         AudioClip streamedAudio;
         WebMPlayback webm;
-        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V");
-        Texture2D y, u, v;
-        Material conversion;
+        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V"), DepthProperty = Shader.PropertyToID("_Depth"),
+            RefinedProperty = Shader.PropertyToID("_Refined"), OffsetProperty = Shader.PropertyToID("_Offset"), FocusProperty = Shader.PropertyToID("_Focus"),
+            StepsProperty = Shader.PropertyToID("_Steps"), EdgeBlurProperty = Shader.PropertyToID("_EdgeBlur"), AspectProperty = Shader.PropertyToID("_Aspect"),
+            FilterRadiusProperty = Shader.PropertyToID("_FilterRadius"), ColorWeightProperty = Shader.PropertyToID("_ColorWeight");
+        Texture2D y, u, v, depthPlane;
+        Material conversion, depthViewMaterial;
         RenderTexture texture;
+        // With a depth video: the decoded picture, and its depth rebuilt at the picture's resolution, which the 3D view combines.
+        RenderTexture color, refined;
+        bool refinedCurrent, composeNeeded;
+        Vector2 tilt;
+        // What the output shows, to redraw only when something changed (the tilt, or a setting changed in place).
+        (Vector2 offset, float focus, float edgeBlur, int steps) shown = (new Vector2(float.NaN, 0), 0, 0, 0);
+        (float filterRadius, float colorWeight, float focus) refinedWith;
+        double lastTiltUpdate;
+        string depthSource;
         UnityWebRequest download;
         string temporaryFile, source;
         bool opened, prepared, playing, wantPlaying, seeking;
@@ -44,6 +59,19 @@ namespace NativeRuntimeRecorder
         public bool Muted { get => muted; set { muted = value; audioSource.mute = value; } }
         public float Volume { get => volume; set => volume = Mathf.Clamp01(value); }
         public bool IsOpen => opened;
+        /// <summary>The open recording has a depth video, so it can be shown in 3D.</summary>
+        public bool HasDepth => webm != null && webm.HasDepth && webm.Ready;
+        /// <summary>Show recordings that have a depth video in 3D (the default). Off shows them flat, like any other video.</summary>
+        public bool Depth3D { get => depth3D; set { if (depth3D == value) return; depth3D = value; composeNeeded = true; Publish(); } }
+        /// <summary>How the 3D view looks and moves. Changes apply on the next frame.</summary>
+        public DepthViewSettings DepthView { get => depthView; set { depthView = value ?? new DepthViewSettings(); composeNeeded = true; } }
+        /// <summary>
+        /// Where the view should turn, -1 to 1 on each axis (+x: as if the viewer moved right, +y: up), such as the pointer's
+        /// position over the picture; zero is straight on. The view follows it smoothly (<see cref="DepthViewSettings.Smoothing"/>).
+        /// </summary>
+        public Vector2 TiltTarget { get; set; }
+        /// <summary>The current, smoothed turn. At zero the picture is exactly the video's.</summary>
+        public Vector2 Tilt => tilt;
         public bool Prepared => prepared;
         public bool Playing => playing;
         public bool Ended { get; private set; }
@@ -91,8 +119,12 @@ namespace NativeRuntimeRecorder
             player.errorReceived += ErrorUnity;
         }
 
-        /// <summary>Opens a local file path or an http(s) URL. Remote WebM files are downloaded to a temporary file first.</summary>
-        public async void Open(string path)
+        /// <summary>Opens a local file path or an http(s) URL. Remote WebM files are downloaded to a temporary file first. A local
+        /// recording's depth video (<c>Name.depth.webm</c>, see <see cref="DepthVideo"/>) opens with it.</summary>
+        public void Open(string path) => Open(path, null);
+
+        /// <summary>Opens a recording and its depth video (a path or URL; null finds a local one beside the recording).</summary>
+        public async void Open(string path, string depthPath)
         {
             Close();
             var request = sourceRevision;
@@ -100,34 +132,54 @@ namespace NativeRuntimeRecorder
             try
             {
                 var remote = Uri.TryCreate(path, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https");
-                if (Path.GetExtension(remote ? uri.AbsolutePath : path).Equals(".webm", StringComparison.OrdinalIgnoreCase))
+                var webmSource = Path.GetExtension(remote ? uri.AbsolutePath : path).Equals(".webm", StringComparison.OrdinalIgnoreCase);
+                if (webmSource || depthPath != null)
                 {
                     if (remote)
                     {
-                        var file = Path.Combine(Application.temporaryCachePath, "video-" + Guid.NewGuid().ToString("N") + ".webm");
-                        using var transfer = UnityWebRequest.Get(uri.AbsoluteUri);
-                        transfer.downloadHandler = new DownloadHandlerFile(file) { removeFileOnAbort = true };
-                        download = transfer;
-                        try
-                        {
-                            var operation = transfer.SendWebRequest();
-                            while (!operation.isDone) await System.Threading.Tasks.Task.Yield();
-                            if (request != sourceRevision) return;
-                            if (transfer.result != UnityWebRequest.Result.Success) throw new IOException(transfer.error);
-                            temporaryFile = file; path = file;
-                        }
-                        finally
-                        {
-                            if (download == transfer) download = null;
-                            if (temporaryFile != file && File.Exists(file)) File.Delete(file);
-                        }
+                        var file = await Download(uri.AbsoluteUri, request);
+                        if (file == null) return;
+                        temporaryFile = file; path = file;
                     }
-                    webm = new WebMPlayback(path);
+                    else depthPath ??= DepthVideo.Find(path);
+                    if (depthPath != null && Uri.TryCreate(depthPath, UriKind.Absolute, out var depthUri) && (depthUri.Scheme == "http" || depthUri.Scheme == "https"))
+                    {
+                        // The depth video is small; without it the recording still plays, flat.
+                        try { depthPath = await Download(depthUri.AbsoluteUri, request); }
+                        catch (IOException error) { Debug.LogWarning("Depth video unavailable: " + error.Message, this); depthPath = null; }
+                        if (request != sourceRevision) return;
+                        depthSource = depthPath;
+                    }
+                    webm = new WebMPlayback(path, depthPath);
                 }
                 else OpenUnity(path);
                 Publish();
             }
             catch (Exception error) { if (request == sourceRevision) Fail(error.Message); }
+        }
+
+        // Downloads to a temporary file; null when a newer Open or Close replaced the request.
+        async System.Threading.Tasks.Task<string> Download(string url, int request)
+        {
+            var file = Path.Combine(Application.temporaryCachePath, "video-" + Guid.NewGuid().ToString("N") + ".webm");
+            using var transfer = UnityWebRequest.Get(url);
+            transfer.downloadHandler = new DownloadHandlerFile(file) { removeFileOnAbort = true };
+            download = transfer;
+            var kept = false;
+            try
+            {
+                var operation = transfer.SendWebRequest();
+                while (!operation.isDone) await System.Threading.Tasks.Task.Yield();
+                if (request != sourceRevision) return null;
+                if (transfer.result != UnityWebRequest.Result.Success) throw new IOException(transfer.error);
+                kept = true;
+                return file;
+            }
+            finally
+            {
+                if (download == transfer) download = null;
+                if (!kept && File.Exists(file)) File.Delete(file);
+            }
         }
 
         void OpenUnity(string path)
@@ -182,6 +234,8 @@ namespace NativeRuntimeRecorder
             audioSource.Stop(); player.Stop();
             webm?.Dispose(); webm = null;
             if (temporaryFile != null) { File.Delete(temporaryFile); temporaryFile = null; }
+            if (depthSource != null) { File.Delete(depthSource); depthSource = null; }
+            refinedCurrent = false; tilt = Vector2.zero; shown.offset = new Vector2(float.NaN, 0);
             baseTime = Duration = 0; source = null; LastError = null;
             ClearTexture(); Publish();
         }
@@ -224,14 +278,17 @@ namespace NativeRuntimeRecorder
                 if (webm.Unsupported) { webm.Dispose(); webm = null; OpenUnity(temporaryFile ?? source); return; }
                 if (!webm.Ready) return;
                 PreparePlanes();
-                if (webm.Upload(y, u, v))
+                if (webm.Upload(y, u, v, depthPlane))
                 {
                     var previous = RenderTexture.active;
                     // Set on every frame: a shader reload (an asset refresh in the Editor) resets the material.
                     conversion.SetTexture(UProperty, u); conversion.SetTexture(VProperty, v);
-                    Graphics.Blit(y, texture, conversion);
+                    // With depth the picture goes to its own texture, which the 3D view composes into the output.
+                    Graphics.Blit(y, webm.HasDepth ? color : texture, conversion);
                     RenderTexture.active = previous;
+                    refinedCurrent = false; composeNeeded = true;
                 }
+                if (webm.HasDepth) Compose();
                 if (!prepared || seeking)
                 {
                     prepared = true; seeking = false; Duration = webm.Duration;
@@ -260,10 +317,70 @@ namespace NativeRuntimeRecorder
 
         void PreparePlanes()
         {
+            if (webm.HasDepth && (depthPlane == null || depthPlane.width != webm.DepthWidth || depthPlane.height != webm.DepthHeight))
+            {
+                Discard(depthPlane);
+                depthPlane = Plane(webm.DepthWidth, webm.DepthHeight);
+                if (depthViewMaterial == null) depthViewMaterial = new Material(Resources.Load<Shader>("NativeRuntimeRecorderDepthView"));
+            }
+            if (webm.HasDepth && (color == null || color.width != webm.Width || color.height != webm.Height))
+            {
+                ReleaseTexture(ref color); ReleaseTexture(ref refined);
+                color = new RenderTexture(webm.Width, webm.Height, 0) { name = "Recording player color" };
+                refined = new RenderTexture(webm.Width, webm.Height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "Recording player depth" };
+                color.Create(); refined.Create();
+                refinedCurrent = false;
+            }
             if (y != null && y.width == webm.Width && y.height == webm.Height) return;
             Discard(y); Discard(u); Discard(v);
             y = Plane(webm.Width, webm.Height); u = Plane((webm.Width + 1) / 2, (webm.Height + 1) / 2); v = Plane(u.width, u.height);
             Resize(webm.Width, webm.Height);
+        }
+
+        // Follows TiltTarget and draws the picture, in 3D when it is turned. Straight on (or with 3D off) it is a plain copy.
+        void Compose()
+        {
+            var now = Time.realtimeSinceStartupAsDouble;
+            var elapsed = (float)Math.Min(.1, now - lastTiltUpdate);
+            lastTiltUpdate = now;
+            var target = depth3D ? Vector2.ClampMagnitude(new Vector2(Mathf.Clamp(TiltTarget.x, -1, 1), Mathf.Clamp(TiltTarget.y, -1, 1)), 1.5f) : Vector2.zero;
+            tilt = depthView.Smoothing > 0 ? Vector2.Lerp(tilt, target, 1 - Mathf.Exp(-elapsed / depthView.Smoothing)) : target;
+            if ((tilt - target).sqrMagnitude < 1e-8f) tilt = target;
+            var offset = depthView.Offset(tilt, (float)color.width / color.height);
+            var view = (offset, depthView.Focus, depthView.EdgeBlur, depthView.Steps(offset, color.width, color.height));
+            var refine = (depthView.FilterRadius, depthView.ColorWeight, depthView.Focus);
+            if (refine != refinedWith) { refinedWith = refine; refinedCurrent = false; composeNeeded = true; }
+            if (!composeNeeded && view.Equals(shown)) return;
+            composeNeeded = false; shown = view;
+            var previous = RenderTexture.active;
+            if (offset == Vector2.zero) Graphics.Blit(color, texture);
+            else
+            {
+                var material = depthViewMaterial;
+                if (!refinedCurrent)
+                {
+                    material.SetTexture(DepthProperty, depthPlane);
+                    material.SetFloat(FilterRadiusProperty, depthView.FilterRadius);
+                    material.SetFloat(ColorWeightProperty, depthView.ColorWeight);
+                    material.SetFloat(FocusProperty, depthView.Focus);
+                    Graphics.Blit(color, refined, material, 0);
+                    refinedCurrent = true;
+                }
+                material.SetTexture(RefinedProperty, refined);
+                material.SetVector(OffsetProperty, offset);
+                material.SetFloat(FocusProperty, depthView.Focus);
+                material.SetFloat(StepsProperty, view.Item4);
+                material.SetFloat(EdgeBlurProperty, depthView.EdgeBlur);
+                material.SetFloat(AspectProperty, (float)color.width / color.height);
+                Graphics.Blit(color, texture, material, 1);
+            }
+            RenderTexture.active = previous;
+        }
+
+        static void ReleaseTexture(ref RenderTexture target)
+        {
+            if (target == null) return;
+            target.Release(); Discard(target); target = null;
         }
 
         void Resize(int width, int height)
@@ -296,7 +413,9 @@ namespace NativeRuntimeRecorder
             download?.Abort();
             webm?.Dispose(); webm = null;
             if (temporaryFile != null) { File.Delete(temporaryFile); temporaryFile = null; }
-            Discard(streamedAudio); Discard(y); Discard(u); Discard(v); Discard(conversion);
+            if (depthSource != null) { File.Delete(depthSource); depthSource = null; }
+            Discard(streamedAudio); Discard(y); Discard(u); Discard(v); Discard(depthPlane); Discard(conversion); Discard(depthViewMaterial);
+            ReleaseTexture(ref color); ReleaseTexture(ref refined);
             texture.Release(); Discard(texture); texture = null;
         }
 

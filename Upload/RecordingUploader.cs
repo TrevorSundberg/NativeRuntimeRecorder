@@ -29,6 +29,8 @@ namespace NativeRuntimeRecorder.Upload
         public string Hash { get; internal set; } = "";
         /// <summary>Why the recording was rejected or cannot be sent, or the last transfer error while retrying.</summary>
         public string Detail { get; internal set; }
+        /// <summary>Its depth video, which uploads with it after the recording itself (see <see cref="DepthVideo"/>); null when none.</summary>
+        public string DepthPath => source != null ? source.DepthPath : DepthVideo.Find(Path);
         internal long modified;
         internal double retryAt;
         internal int failures;
@@ -128,7 +130,7 @@ namespace NativeRuntimeRecorder.Upload
         }
         [Serializable] sealed class Refusal { public string error, reason, detail; }
         [Serializable] internal sealed class Rejection { public string hash, reason; }
-        [Serializable] internal sealed class FileState { public string name, uploadId, hash; public long size, modified; public bool notUploadable; }
+        [Serializable] internal sealed class FileState { public string name, uploadId, hash, depthHash; public long size, modified, depthSize; public bool notUploadable; }
         [Serializable] internal sealed class SavedState
         {
             public string clientId;
@@ -165,6 +167,7 @@ namespace NativeRuntimeRecorder.Upload
         bool running, scanning, rescan, lastEligible, progressiveAvailable = true;
         double nextScan, nextProgress;
         RecordingUpload uploading, checking;
+        long depthUploadSize;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void ResetStatics() => instance = null;
@@ -281,10 +284,12 @@ namespace NativeRuntimeRecorder.Upload
                 var files = await Task.Run(() => System.IO.Directory.Exists(folder) ? new DirectoryInfo(folder).GetFiles("*.webm") : Array.Empty<FileInfo>());
                 if (this == null) return;
                 var found = new HashSet<string>(StringComparer.Ordinal);
+                var depthSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                foreach (var file in files) if (DepthVideo.IsDepthPath(file.Name)) depthSizes[file.Name] = file.Length;
                 foreach (var file in files)
                 {
-                    // Exports appear as .webm only after atomic finalization.
-                    if (file.Length == 0) continue;
+                    // Exports appear as .webm only after atomic finalization. A depth video uploads with its recording.
+                    if (file.Length == 0 || DepthVideo.IsDepthPath(file.Name)) continue;
                     found.Add(file.FullName);
                     var entry = entries.Find(value => value.Path == file.FullName);
                     if (entry?.source != null)
@@ -307,7 +312,10 @@ namespace NativeRuntimeRecorder.Upload
                         else if (saved.hash?.Length == 64)
                         {
                             entry.Hash = saved.hash;
-                            if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; }
+                            // Synced only with its depth video, when it has one.
+                            var depthSynced = !depthSizes.TryGetValue(System.IO.Path.GetFileName(DepthVideo.PathFor(file.Name)), out var depthSize) ||
+                                saved.depthHash?.Length == 64 && saved.depthSize == depthSize && (state.synced.Contains(saved.depthHash) || state.rejected.Contains(saved.depthHash));
+                            if (state.synced.Contains(entry.Hash) && depthSynced) { entry.State = UploadState.Synced; entry.Progress = 1; }
                             else if (state.rejected.Contains(entry.Hash)) { entry.State = UploadState.Rejected; entry.Detail = state.RejectionReason(entry.Hash); }
                         }
                     }
@@ -339,7 +347,7 @@ namespace NativeRuntimeRecorder.Upload
             if (uploading != null && Time.realtimeSinceStartupAsDouble >= nextProgress)
             {
                 nextProgress = Time.realtimeSinceStartupAsDouble + .25;
-                var progress = (float)Math.Min(1, (double)Interlocked.Read(ref uploadProgress.Bytes) / Math.Max(1, uploading.Size));
+                var progress = (float)Math.Min(1, (double)Interlocked.Read(ref uploadProgress.Bytes) / Math.Max(1, depthUploadSize > 0 ? depthUploadSize : uploading.Size));
                 if (progress != uploading.Progress) { uploading.Progress = progress; Publish(); }
             }
             var eligible = Eligible;
@@ -405,7 +413,7 @@ namespace NativeRuntimeRecorder.Upload
                     var saved = FileRecord(entry.Name);
                     saved.hash = entry.Hash; saved.size = entry.Size; saved.modified = entry.modified; Save();
                 }
-                if (state.synced.Contains(entry.Hash)) { entry.State = UploadState.Synced; entry.Progress = 1; return; }
+                if (state.synced.Contains(entry.Hash)) { await Finish(entry, checkOnly, cancellation); return; }
                 RequireEligible(cancellation);
                 var route = "/api/videos/" + (entry.uploadId != null && !checkOnly ? "uploads/" + entry.uploadId : entry.Hash);
                 var status = entry.sessionKnown && !checkOnly
@@ -469,7 +477,8 @@ namespace NativeRuntimeRecorder.Upload
                 }
                 if (!status.complete || status.size != entry.Size) throw new InvalidDataException("Cloud did not confirm the video.");
                 state.synced.Add(entry.Hash); Save();
-                entry.State = UploadState.Synced; entry.Progress = 1; entry.failures = 0; entry.Detail = null;
+                entry.failures = 0; entry.Detail = null;
+                await Finish(entry, checkOnly, cancellation);
             }
             // HttpClient disposal can surface a different exception while shutting down.
             catch (Exception) when (cancellation.IsCancellationRequested)
@@ -512,11 +521,89 @@ namespace NativeRuntimeRecorder.Upload
             }
         }
 
-        string UploadBody(string name, long size)
+        // The recording is confirmed; its depth video (if any) follows, and only then is the entry synced, so a recording and its
+        // depth video share one entry and one status.
+        async Task Finish(RecordingUpload entry, bool checkOnly, CancellationToken cancellation)
+        {
+            var depth = entry.DepthPath;
+            var result = depth != null ? await SyncDepth(entry, depth, checkOnly, cancellation) : DepthResult.Done;
+            if (result == DepthResult.Done) { entry.State = UploadState.Synced; entry.Progress = 1; }
+            else if (result == DepthResult.Validating)
+            {
+                entry.State = UploadState.Validating; entry.Progress = 1;
+                entry.retryAt = Time.realtimeSinceStartupAsDouble + 3;
+            }
+            // A status check found the depth video unsent: the next upload sends it.
+            else { entry.State = UploadState.WaitingToSync; entry.retryAt = 0; }
+        }
+
+        enum DepthResult { Done, Validating, Unsent }
+
+        // Uploads the depth video by its hash, naming the recording it belongs to. Done once the service has it (or refused it:
+        // the recording stays shared without 3D). A status check (checkOnly) never sends parts.
+        async Task<DepthResult> SyncDepth(RecordingUpload entry, string path, bool checkOnly, CancellationToken cancellation)
+        {
+            var saved = FileRecord(entry.Name);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 128 * 1024, true);
+            var size = stream.Length;
+            if (saved.depthHash?.Length != 64 || saved.depthSize != size)
+            {
+                saved.depthHash = await Task.Run(() => Hash(stream, cancellation), cancellation);
+                saved.depthSize = size; Save();
+            }
+            var hash = saved.depthHash;
+            if (state.synced.Contains(hash) || state.rejected.Contains(hash)) return DepthResult.Done;
+            RequireEligible(cancellation);
+            var route = "/api/videos/" + hash;
+            var body = UploadBody(System.IO.Path.GetFileName(path), size, entry.Hash);
+            try
+            {
+                var status = await Request(HttpMethod.Post, route + "/upload", Json(body), cancellation);
+                if (!status.complete && !status.validating)
+                {
+                    if (checkOnly) return DepthResult.Unsent;
+                    var chunkSize = status.chunkSize;
+                    if (chunkSize < 5 * 1024 * 1024 || chunkSize > 16 * 1024 * 1024) throw new InvalidDataException("Invalid cloud chunk size.");
+                    var partCount = (int)((size + chunkSize - 1) / chunkSize);
+                    var received = new HashSet<int>(status.uploadedParts ?? Array.Empty<int>());
+                    for (var number = 1; number < status.nextPart; ++number) received.Add(number);
+                    entry.State = UploadState.Uploading; entry.Progress = 0; uploading = entry;
+                    Interlocked.Exchange(ref uploadProgress.Bytes, 0);
+                    depthUploadSize = size; Publish();
+                    for (var number = 1; number <= partCount; ++number)
+                    {
+                        if (received.Contains(number)) continue;
+                        var offset = (long)(number - 1) * chunkSize;
+                        await Request(HttpMethod.Put, route + "/parts/" + number,
+                            new UploadContent(path, offset, Math.Min(chunkSize, size - offset), uploadProgress, cancellation), cancellation);
+                    }
+                    uploading = null; depthUploadSize = 0;
+                    RequireEligible(cancellation);
+                    status = await Request(HttpMethod.Post, route + "/complete", Json("{\"hash\":\"" + hash + "\",\"size\":" + size + "}"), cancellation);
+                }
+                if (status.validating) return DepthResult.Validating;
+                if (!status.complete || status.size != size) throw new InvalidDataException("Cloud did not confirm the depth video.");
+                state.synced.Add(hash); Save();
+                return DepthResult.Done;
+            }
+            catch (CloudError refused) when (refused.Status == 415)
+            {
+                state.rejected.Add(hash);
+                state.rejections.Add(new Rejection { hash = hash, reason = refused.Reason });
+                Save();
+                entry.Detail = "Depth video rejected: " + (refused.Reason ?? "no reason given");
+                Debug.LogWarning($"Depth video upload rejected ({entry.Name}): {refused.Reason ?? "no reason given"}");
+                return DepthResult.Done;
+            }
+            finally { if (uploading == entry) { uploading = null; depthUploadSize = 0; } }
+        }
+
+        string UploadBody(string name, long size, string depthOf = null)
         {
             var body = new StringBuilder("{\"name\":").Append(Quote(name)).Append(",\"size\":").Append(size)
                 .Append(",\"clientId\":\"").Append(state.clientId).Append("\",\"consentVersion\":1");
             if (appId.Length > 0) body.Append(",\"app\":").Append(Quote(appId));
+            if (depthOf != null) body.Append(",\"depthOf\":\"").Append(depthOf).Append('"');
             return body.Append('}').ToString();
         }
 

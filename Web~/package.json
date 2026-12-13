@@ -1,0 +1,37 @@
+{
+  "name": "native-runtime-recorder-depth-video",
+  "version": "2.1.0",
+  "description": "<depth-video>: plays Native Runtime Recorder recordings in 3D with their depth videos (WebGL 1, WebCodecs), a plain video otherwise.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TrevorSundberg/NativeRuntimeRecorder.git",
+    "directory": "Web~"
+  },
+  "type": "module",
+  "main": "dist/depth-video.js",
+  "module": "dist/depth-video.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/depth-video.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": true,
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2020 --outfile=dist/depth-video.js && esbuild src/index.ts --bundle --format=esm --target=es2020 --minify --outfile=dist/depth-video.min.js && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "playwright-core": "^1.52.0",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.3"
+  }
+}

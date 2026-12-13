@@ -10,10 +10,23 @@ namespace NativeRuntimeRecorder
     internal sealed class RecordingCapture : IDisposable
     {
         static readonly ProfilerMarker CaptureMarker = new("NativeRuntimeRecorder.CaptureAndReadback");
+        static readonly ProfilerMarker DepthMarker = new("NativeRuntimeRecorder.Depth");
+        static readonly int CameraDepthTextureId = Shader.PropertyToID("_CameraDepthTexture"), OutputId = Shader.PropertyToID("Output"),
+            RemapId = Shader.PropertyToID("DepthRemap"), HasRemapId = Shader.PropertyToID("HasRemap"), CameraSizeId = Shader.PropertyToID("CameraSize"),
+            InverseDistanceId = Shader.PropertyToID("InverseDistance"), OrthographicId = Shader.PropertyToID("Orthographic"),
+            IsOrthographicId = Shader.PropertyToID("IsOrthographic"), FlipYId = Shader.PropertyToID("FlipY");
+        static Texture2D noRemap;
         readonly ComputeShader conversion;
         readonly ComputeBuffer pixels;
         readonly int width, height, layoutWidth, layoutHeight, frameRate;
         long nextCaptureFrame;
+        // The optional depth plane, converted at the end of the depth camera's rendering into the same buffer.
+        readonly DepthFormat depth;
+        readonly ComputeShader depthConversion;
+        readonly CommandBuffer depthCommands;
+        readonly int depthKernel, blankKernel, depthGroups;
+        readonly LocalKeyword depthArray;
+        int depthFrame = -1;
         internal RenderTexture Source { get; private set; }
 
         internal static bool IsSupported(out string error)
@@ -49,13 +62,30 @@ namespace NativeRuntimeRecorder
 
         // Frames are converted in 8x2 tiles, so the I420 buffer is padded to whole tiles; the encoder reads only width x height.
         internal static int FrameBytes(int width, int height) => ((width + 7) & ~7) * ((height + 1) & ~1) * 3 / 2;
+        // The depth plane is luma only, padded the same way.
+        internal static int DepthBytes(int width, int height) => ((width + 7) & ~7) * ((height + 1) & ~1);
 
-        internal RecordingCapture(int width, int height, int frameRate)
+        internal RecordingCapture(int width, int height, int frameRate, DepthFormat depth = null)
         {
-            this.width = width; this.height = height; this.frameRate = frameRate;
+            this.width = width; this.height = height; this.frameRate = frameRate; this.depth = depth;
             layoutWidth = (width + 7) & ~7; layoutHeight = (height + 1) & ~1;
             conversion = UnityEngine.Object.Instantiate(Resources.Load<ComputeShader>("NativeRuntimeRecorderI420"));
-            pixels = new ComputeBuffer(FrameBytes(width, height) / 4, sizeof(uint));
+            pixels = new ComputeBuffer((FrameBytes(width, height) + (depth != null ? DepthBytes(depth.Width, depth.Height) : 0)) / 4, sizeof(uint));
+            if (depth != null)
+            {
+                depthConversion = UnityEngine.Object.Instantiate(Resources.Load<ComputeShader>("NativeRuntimeRecorderDepth"));
+                depthKernel = depthConversion.FindKernel("Depth"); blankKernel = depthConversion.FindKernel("Blank");
+                depthArray = new LocalKeyword(depthConversion, "NRR_DEPTH_ARRAY");
+                int depthLayoutWidth = (depth.Width + 7) & ~7, depthLayoutHeight = (depth.Height + 1) & ~1;
+                depthGroups = (depthLayoutWidth / 4 * depthLayoutHeight + 63) / 64;
+                depthConversion.SetInt("OutputOffset", FrameBytes(width, height) / 4);
+                depthConversion.SetInt("LayoutWidth", depthLayoutWidth); depthConversion.SetInt("LayoutHeight", depthLayoutHeight);
+                depthConversion.SetInt("DepthWidth", depth.Width); depthConversion.SetInt("DepthHeight", depth.Height);
+                depthConversion.SetFloat("Far", depth.Far); depthConversion.SetFloat("LogScale", 1 / Mathf.Log(depth.Far / depth.Near));
+                depthConversion.SetBuffer(blankKernel, OutputId, pixels);
+                depthCommands = new CommandBuffer { name = "Record depth" };
+                if (noRemap == null) noRemap = new Texture2D(1, 1, TextureFormat.RGHalf, false) { hideFlags = HideFlags.HideAndDontSave };
+            }
             conversion.SetInt("Width", layoutWidth);
             conversion.SetInt("Height", layoutHeight);
             conversion.SetInt("FrameWidth", width);
@@ -95,7 +125,59 @@ namespace NativeRuntimeRecorder
                 viewport == null && SystemInfo.graphicsUVStartsAtTop);
             RenderTexture.active = previous;
             conversion.Dispatch(0, (layoutWidth * layoutHeight / 16 + 127) / 128, 1, 1);
+            // The depth camera did not render in this frame or the last (disabled, or another view is shown): no depth.
+            if (depth != null && Time.frameCount - depthFrame > 1) depthConversion.Dispatch(blankKernel, depthGroups, 1, 1);
             frame.Request = AsyncGPUReadback.RequestIntoNativeArray(ref frame.Pixels, pixels, frame.Completed);
+        }
+
+        internal bool HasDepth => depth != null;
+
+        // Converting only on frames that will be captured; the small lead covers the time between the camera and the frame's end.
+        internal bool WantsDepth(RecordingSession session) =>
+            depth != null && session.Ready && !session.CaptureEnded && !session.Finished && (long)((session.Elapsed + .004) * frameRate) >= nextCaptureFrame;
+
+        // Converts the depth camera's depth texture into this frame's depth plane, right after the camera rendered. A null
+        // depthTexture (none yet) or blank records no depth.
+        internal void ConvertDepth(Camera camera, Texture depthTexture, bool flipY, Texture remap, bool blank, ScriptableRenderContext? context)
+        {
+            using var scope = DepthMarker.Auto();
+            var commands = depthCommands;
+            commands.Clear();
+            RecordDepth(commands, camera, depthTexture != null ? new RenderTargetIdentifier(depthTexture) : (RenderTargetIdentifier?)null,
+                depthTexture != null && depthTexture.dimension == TextureDimension.Tex2DArray, flipY, remap, blank);
+            if (context.HasValue)
+            {
+                // The pipeline has already submitted the camera.
+                context.Value.ExecuteCommandBuffer(commands);
+                context.Value.Submit();
+            }
+            else Graphics.ExecuteCommandBuffer(commands);
+        }
+
+        // The same, recorded into a command buffer that runs while the camera renders (the camera's own command buffer or a
+        // render pipeline pass). array: the texture is an array (HDRP and single-pass XR), its first slice the camera's.
+        internal void RecordDepth(CommandBuffer commands, Camera camera, RenderTargetIdentifier? depthTexture, bool array, bool flipY, Texture remap, bool blank)
+        {
+            depthFrame = Time.frameCount;
+            if (blank || depthTexture == null) commands.DispatchCompute(depthConversion, blankKernel, depthGroups, 1, 1);
+            else
+            {
+                float near = camera.nearClipPlane, far = camera.farClipPlane;
+                var reversed = SystemInfo.usesReversedZBuffer;
+                // 1 / distance is linear in a perspective depth buffer; distance is linear in an orthographic one.
+                commands.SetComputeVectorParam(depthConversion, InverseDistanceId, reversed
+                    ? new Vector4((far - near) / (near * far), 1 / far) : new Vector4((near - far) / (near * far), 1 / near));
+                commands.SetComputeVectorParam(depthConversion, OrthographicId, reversed ? new Vector4(far, near - far) : new Vector4(near, far - near));
+                commands.SetComputeIntParam(depthConversion, IsOrthographicId, camera.orthographic ? 1 : 0);
+                commands.SetComputeIntParam(depthConversion, FlipYId, flipY ? 1 : 0);
+                commands.SetComputeVectorParam(depthConversion, CameraSizeId, new Vector4(camera.pixelWidth, camera.pixelHeight));
+                commands.SetComputeIntParam(depthConversion, HasRemapId, remap != null ? 1 : 0);
+                commands.SetComputeTextureParam(depthConversion, depthKernel, RemapId, remap != null ? remap : noRemap);
+                commands.SetComputeTextureParam(depthConversion, depthKernel, CameraDepthTextureId, depthTexture.Value);
+                commands.SetKeyword(depthConversion, depthArray, array);
+                commands.SetComputeBufferParam(depthConversion, depthKernel, OutputId, pixels);
+                commands.DispatchCompute(depthConversion, depthKernel, depthGroups, 1, 1);
+            }
         }
 
         void ReleaseSource()
@@ -117,6 +199,8 @@ namespace NativeRuntimeRecorder
             pixels.Dispose();
             ReleaseSource();
             DestroyResource(conversion);
+            if (depthConversion != null) DestroyResource(depthConversion);
+            depthCommands?.Release();
         }
     }
 }

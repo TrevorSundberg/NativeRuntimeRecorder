@@ -41,7 +41,9 @@ namespace NativeRuntimeRecorder
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_version();
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_create([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string tempDirectory, int width, int height, int fps, int kbps, int threads, ref EncoderSettings settings);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_error(IntPtr recorder);
-        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_video(IntPtr recorder, IntPtr pixels, long microseconds, int duration);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_video(IntPtr recorder, IntPtr pixels, long microseconds, int duration, IntPtr depth);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_depth(IntPtr recorder, int width, int height, int kbps, int threads, ref EncoderSettings settings);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_depth_tag(IntPtr recorder, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_audio(IntPtr recorder, [In] float[] stereo);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_finish(IntPtr recorder);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern void nrr_end_video(IntPtr recorder);
@@ -49,16 +51,16 @@ namespace NativeRuntimeRecorder
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern void nrr_retain(IntPtr recorder, ulong from, int seconds);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern ulong nrr_buffer_bytes(IntPtr recorder);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_snapshot(IntPtr recorder, ulong from, ulong end);
-        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_export(IntPtr snapshot, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_export(IntPtr snapshot, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string depthPath);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr nrr_snapshot_error(IntPtr snapshot);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern void nrr_snapshot_destroy(IntPtr snapshot);
-        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_stream_begin(IntPtr recorder, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, ulong from);
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_stream_begin(IntPtr recorder, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string depthPath, ulong from);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern long nrr_stream_update(IntPtr recorder, ulong end, int finish);
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl)] static extern int nrr_tag(IntPtr recorder, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
 
         internal static void ValidateNativeVersion()
         {
-            if (nrr_version() != 4) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
+            if (nrr_version() != 5) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
         }
 
         internal sealed class Frame
@@ -134,6 +136,9 @@ namespace NativeRuntimeRecorder
         readonly Thread worker;
         readonly string tempDirectory;
         readonly int width, height, fps, bitrate, threads;
+        // The depth video, or null. ColorBytes: where its plane starts in each frame buffer.
+        internal readonly DepthFormat Depth;
+        internal readonly int ColorBytes;
         readonly long startTicks = Stopwatch.GetTimestamp();
         internal long audioWritten;
         long audioRead;
@@ -158,7 +163,7 @@ namespace NativeRuntimeRecorder
         // otherwise the whole session is written to path when it stops.
         internal RecordingSession(string path, string tempDirectory, int width, int height, int fps, int bitrate, int threads, int sampleRate, double dspTime,
             bool rolling = false, int recentSeconds = DefaultRecentSeconds, KeyValuePair<string, string>[] tags = null, int minimumFrameRate = DefaultMinimumFrameRate,
-            EncoderSettings? encoding = null)
+            EncoderSettings? encoding = null, DepthFormat depth = null)
         {
             this.encoding = encoding ?? EncoderSettings.Default;
             lock (AudioRings) (audio, audioIndices) = AudioRings.Count > 0 ? AudioRings.Pop() : (new float[AudioCapacity * 2], new long[AudioCapacity]);
@@ -167,8 +172,13 @@ namespace NativeRuntimeRecorder
             Rolling = rolling; this.recentSeconds = recentSeconds; this.tags = tags ?? Array.Empty<KeyValuePair<string, string>>();
             Path = path; this.tempDirectory = tempDirectory;
             this.width = width; this.height = height; this.fps = fps; this.bitrate = bitrate; this.threads = threads;
+            // Only rolling buffers record depth: whole-session files (the Scene view) are color only.
+            Depth = rolling ? depth : null;
             SampleRate = sampleRate; StartDspTime = dspTime;
-            for (var i = 0; i < Frames.Length; ++i) Frames[i] = new Frame(RecordingCapture.FrameBytes(width, height));
+            // The depth plane follows the color planes in the same readback.
+            ColorBytes = RecordingCapture.FrameBytes(width, height);
+            var depthBytes = Depth != null ? RecordingCapture.DepthBytes(Depth.Width, Depth.Height) : 0;
+            for (var i = 0; i < Frames.Length; ++i) Frames[i] = new Frame(ColorBytes + depthBytes);
             worker = new Thread(Encode) { IsBackground = true, Name = "Video recording", Priority = ThreadPriority.BelowNormal };
             exporter = new Thread(Export) { IsBackground = true, Name = "Video export", Priority = ThreadPriority.BelowNormal };
             exporter.Start();
@@ -179,7 +189,7 @@ namespace NativeRuntimeRecorder
         {
             if (!Rolling || ManualRecording || Stopping || Finished || Volatile.Read(ref PendingExports) >= 3) return null;
             ManualRecording = true;
-            var recording = new ProgressiveRecording(path, tags);
+            var recording = new ProgressiveRecording(path, tags, Depth != null ? DepthVideo.PathFor(path) : null);
             commands.Enqueue(new Command(0, path, recording));
             return recording;
         }
@@ -223,7 +233,7 @@ namespace NativeRuntimeRecorder
                     manualStart = Interlocked.Read(ref EncodedMicroseconds);
                     nrr_retain(encoder, (ulong)manualStart, recentSeconds);
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(manualPath));
-                    Check(nrr_stream_begin(encoder, manualPath + ".partial", (ulong)manualStart), encoder);
+                    Check(nrr_stream_begin(encoder, manualPath + ".partial", Depth != null ? DepthVideo.PathFor(manualPath) + ".partial" : null, (ulong)manualStart), encoder);
                     nextExportUpdate = manualStart + 1000000;
                 }
                 else if (command.Kind == 1)
@@ -249,9 +259,17 @@ namespace NativeRuntimeRecorder
         void FinishManual(IntPtr encoder)
         {
             UpdateManual(encoder, true);
+            // The depth video appears first, so a recording is never seen without its depth.
+            if (Depth != null) MoveDepth(manualPath);
             File.Move(manualPath + ".partial", manualPath);
             manualRecording.Completed = true;
             Saved.Enqueue(new SaveResult(manualPath, null));
+        }
+
+        static void MoveDepth(string path)
+        {
+            var depth = DepthVideo.PathFor(path);
+            File.Move(depth + ".partial", depth);
         }
 
         void Export()
@@ -262,7 +280,8 @@ namespace NativeRuntimeRecorder
                 try
                 {
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(job.path));
-                    if (nrr_export(job.snapshot, job.path + ".partial") == 0) throw new IOException(Marshal.PtrToStringAnsi(nrr_snapshot_error(job.snapshot)));
+                    if (nrr_export(job.snapshot, job.path + ".partial", Depth != null ? DepthVideo.PathFor(job.path) + ".partial" : null) == 0) throw new IOException(Marshal.PtrToStringAnsi(nrr_snapshot_error(job.snapshot)));
+                    if (Depth != null) MoveDepth(job.path);
                     File.Move(job.path + ".partial", job.path);
                 }
                 catch (Exception exception) { error = exception.Message; }
@@ -444,6 +463,12 @@ namespace NativeRuntimeRecorder
                 encoder = nrr_create(temporaryPath, tempDirectory, width, height, fps, bitrate, threads, ref settings);
                 if (encoder == IntPtr.Zero) throw new IOException("Could not create the WebM encoder or recording file.");
                 foreach (var tag in tags) Check(nrr_tag(encoder, tag.Key, tag.Value), encoder);
+                if (Depth != null)
+                {
+                    // Depth is a quarter of the pixels or fewer: half the color encoder's threads are ample.
+                    Check(nrr_depth(encoder, Depth.Width, Depth.Height, Depth.Kbps, Math.Max(1, threads / 2), ref settings), encoder);
+                    foreach (var tag in Depth.Tags) Check(nrr_depth_tag(encoder, tag.Key, tag.Value), encoder);
+                }
                 if (Rolling) nrr_retain(encoder, ulong.MaxValue, recentSeconds);
                 Ready = true;
                 while (true)
@@ -464,7 +489,8 @@ namespace NativeRuntimeRecorder
                     {
                         var begin = Stopwatch.GetTimestamp();
                         AdvanceTimeline(encoder, frame.Timestamp);
-                        Check(nrr_video(encoder, frame.Pointer, videoTimestamp, (int)Math.Min(MaximumFrameMicroseconds, 1000000 / fps)), encoder);
+                        Check(nrr_video(encoder, frame.Pointer, videoTimestamp, (int)Math.Min(MaximumFrameMicroseconds, 1000000 / fps),
+                            Depth != null ? frame.Pointer + ColorBytes : IntPtr.Zero), encoder);
                         var elapsed = (Stopwatch.GetTimestamp() - begin) * 1000.0 / Stopwatch.Frequency;
                         EncodeMilliseconds += elapsed;
                         MaxEncodeMilliseconds = Math.Max(MaxEncodeMilliseconds, elapsed);

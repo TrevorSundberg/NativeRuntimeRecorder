@@ -25,11 +25,15 @@ inline std::wstring Widen(const char *path) {
 
 // Encoded bytes live in automatically deleted temporary files. Only packet indexes
 // stay in RAM. Snapshots hold chunks alive while the encoder continues/evicts.
+// Every track shares one timeline: the audio, the color video and its optional depth video.
+enum Track : uint8_t { AudioTrack = 0, VideoTrack = 1, DepthTrack = 2 };
+
 struct StoredPacket {
   uint64_t time;
   long offset;
   uint32_t size;
-  bool video, key;
+  uint8_t track;
+  bool key;
 };
 
 struct PacketChunk {
@@ -82,10 +86,10 @@ struct PacketChunk {
     return (write ? fwrite(bytes, 1, size, file) : fread(bytes, 1, size, file)) == size;
 #endif
   }
-  bool Append(const uint8_t *bytes, uint32_t size, uint64_t time, bool video, bool key) {
+  bool Append(const uint8_t *bytes, uint32_t size, uint64_t time, uint8_t track, bool key) {
     std::lock_guard<std::mutex> guard(mutex);
     if (!Transfer(const_cast<uint8_t *>(bytes), size, length, true)) return false;
-    packets.push_back({time, length, size, video, key});
+    packets.push_back({time, length, size, track, key});
     length += size;
     return true;
   }
@@ -105,7 +109,8 @@ struct SnapshotChunk {
 struct RecordingSnapshot {
   std::vector<SnapshotChunk> chunks;
   uint64_t start = 0, audio_start = 0, end = 0;
-  int width, height, fps, preskip;
-  std::vector<std::pair<std::string, std::string>> tags;
+  // A depth size of 0 means the recording has no depth video.
+  int width, height, fps, preskip, depth_width = 0, depth_height = 0;
+  std::vector<std::pair<std::string, std::string>> tags, depth_tags;
   std::string error;
 };

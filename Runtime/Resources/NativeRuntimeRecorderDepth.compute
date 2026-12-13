@@ -1,0 +1,82 @@
+// Converts a camera's depth buffer into the depth video's luma plane (see DepthVideo): one dispatch at the end of the
+// camera's rendering, written into the same buffer as the color planes so both share one readback.
+#pragma kernel Depth
+#pragma kernel Blank
+#pragma multi_compile_local __ NRR_DEPTH_ARRAY
+
+#ifdef NRR_DEPTH_ARRAY
+// HDRP keeps camera textures in arrays (one slice per XR view) on most graphics APIs.
+Texture2DArray<float> _CameraDepthTexture;
+#define LOAD_DEPTH(p) _CameraDepthTexture.Load(int4(p, 0, 0))
+#else
+Texture2D<float> _CameraDepthTexture;
+#define LOAD_DEPTH(p) _CameraDepthTexture.Load(int3(p, 0))
+#endif
+Texture2D<float2> DepthRemap;
+SamplerState sampler_LinearClamp;
+RWStructuredBuffer<uint> Output;
+// Output: the plane starts at word OutputOffset, rows of LayoutWidth bytes (a multiple of 8), DepthWidth x DepthHeight encoded.
+uint OutputOffset, LayoutWidth, LayoutHeight, DepthWidth, DepthHeight;
+// CameraSize: the camera's pixel size; a larger texture holds it in its corner (HDRP's depth pyramid and scaled RTHandles).
+float2 CameraSize;
+// Perspective: 1 / distance = InverseDistance.x * depth + InverseDistance.y. Orthographic: distance = Orthographic.x + Orthographic.y * depth.
+float2 InverseDistance, Orthographic;
+// Encoding: v = log(Far / distance) * LogScale, LogScale = 1 / log(Far / Near).
+float Far, LogScale;
+int IsOrthographic, FlipY, HasRemap;
+
+float Encoded(float depth)
+{
+    float inverseDistance = IsOrthographic != 0 ? 1.0 / max(Orthographic.x + Orthographic.y * depth, 1e-6) : InverseDistance.x * depth + InverseDistance.y;
+    return saturate(log(max(inverseDistance * Far, 1e-6)) * LogScale);
+}
+
+uint Luma(uint2 pixel)
+{
+    pixel = min(pixel, uint2(DepthWidth - 1, DepthHeight - 1));
+    // Rows are written top-down; texture UVs start at the bottom.
+    float2 uv = (pixel + 0.5) / float2(DepthWidth, DepthHeight);
+    if (FlipY == 0) uv.y = 1 - uv.y;
+    // A distorting post effect (such as a fisheye lens) maps each picture UV to where it sampled the camera.
+    if (HasRemap != 0) uv = DepthRemap.SampleLevel(sampler_LinearClamp, uv, 0);
+    uint width, height, elements;
+#ifdef NRR_DEPTH_ARRAY
+    _CameraDepthTexture.GetDimensions(width, height, elements);
+#else
+    _CameraDepthTexture.GetDimensions(width, height);
+#endif
+    float2 size = float2(width, height);
+    float2 used = size * min(1.0, CameraSize / size);
+    // Nearest of four samples across the output pixel: thin foreground edges survive the reduced resolution.
+    float2 footprint = used / float2(DepthWidth, DepthHeight) * 0.25;
+    float2 center = uv * used;
+    float v = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        float2 offset = float2(i & 1 ? footprint.x : -footprint.x, i & 2 ? footprint.y : -footprint.y);
+        uint2 texel = (uint2)clamp(center + offset, 0, used - 1);
+        v = max(v, Encoded(LOAD_DEPTH(texel)));
+    }
+    bool inside = all(uv >= 0) && all(uv <= 1);
+    return inside ? (uint)round(32 + v * 203) : 16u;
+}
+
+[numthreads(64, 1, 1)]
+void Depth(uint3 id : SV_DispatchThreadID)
+{
+    uint wordsPerRow = LayoutWidth / 4u;
+    if (id.x >= wordsPerRow * LayoutHeight) return;
+    uint2 origin = uint2(id.x % wordsPerRow * 4u, id.x / wordsPerRow);
+    uint word = 0;
+    [unroll]
+    for (uint i = 0; i < 4u; ++i) word |= Luma(origin + uint2(i, 0)) << (i * 8u);
+    Output[OutputOffset + id.x] = word;
+}
+
+// No depth this frame: luma 16 everywhere.
+[numthreads(64, 1, 1)]
+void Blank(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < LayoutWidth / 4u * LayoutHeight) Output[OutputOffset + id.x] = 0x10101010u;
+}

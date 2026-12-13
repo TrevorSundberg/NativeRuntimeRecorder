@@ -25,7 +25,7 @@ namespace NativeRuntimeRecorder
         readonly Image video;
         readonly Slider seek;
         readonly Icon playIcon, overlayIcon;
-        readonly Button closeButton;
+        readonly Button closeButton, depthButton;
         IRecordingSharing sharing;
         string selectedPath;
         bool resumeAfterSeek;
@@ -83,6 +83,9 @@ namespace NativeRuntimeRecorder
             overlayIcon = Add(Add(overlay, "nrr-overlay-button"), "nrr-icon", new Icon(Icon.Shape.Play));
             message = Add(preview, "nrr-message", new Label());
             preview.RegisterCallback<ClickEvent>(_ => TogglePlaying());
+            // Recordings with depth turn toward the pointer, like a window onto the scene.
+            preview.RegisterCallback<PointerMoveEvent>(change => player.TiltTarget = TiltAt(change.localPosition));
+            preview.RegisterCallback<PointerLeaveEvent>(_ => player.TiltTarget = Vector2.zero);
 
             var controls = Add(playerPane, "nrr-controls");
             var playButton = Add(controls, "nrr-icon-button", new Button(TogglePlaying) { tooltip = "Play/Pause (Space)", focusable = false });
@@ -92,6 +95,8 @@ namespace NativeRuntimeRecorder
             seek.RegisterValueChangedCallback(change => Seek(change.newValue));
             seek.RegisterCallback<PointerCaptureOutEvent>(_ => resumeAfterSeek = false);
             seek.RegisterCallback<PointerUpEvent>(_ => resumeAfterSeek = false, TrickleDown.TrickleDown);
+            // Shown only for recordings with a depth video.
+            depthButton = Add(controls, "nrr-depth-button", new Button(() => player.Depth3D = !player.Depth3D) { text = "3D", tooltip = "3D view", focusable = false });
             details = Add(playerPane, "nrr-details", new Label());
             statusDetail = Add(playerPane, "nrr-status-detail", new Label());
 
@@ -211,7 +216,18 @@ namespace NativeRuntimeRecorder
             if (!Shown()) return;
             if (Time.realtimeSinceStartupAsDouble >= nextRefresh) Refresh();
             Sync();
-            if (player.Playing) video.MarkDirtyRepaint();
+            if (player.Playing || player.HasDepth) video.MarkDirtyRepaint();
+        }
+
+        // The pointer's place over the shown picture, -1 to 1 from its center (+y up).
+        Vector2 TiltAt(Vector2 position)
+        {
+            var bounds = video.layout;
+            if (shownWidth <= 0 || shownHeight <= 0 || bounds.width <= 0 || bounds.height <= 0) return Vector2.zero;
+            var scale = Mathf.Min(bounds.width / shownWidth, bounds.height / shownHeight);
+            var size = new Vector2(shownWidth * scale, shownHeight * scale) * .5f;
+            var center = bounds.center;
+            return new Vector2((position.x - center.x) / size.x, (center.y - position.y) / size.y);
         }
 
         // Runs every tick while shown, so it allocates nothing unless a label's text actually changes.
@@ -235,6 +251,8 @@ namespace NativeRuntimeRecorder
             seek.SetValueWithoutNotify(player.Position);
             var playing = player.Playing;
             playIcon.Set(playing ? Icon.Shape.Pause : Icon.Shape.Play);
+            depthButton.style.display = player.HasDepth ? DisplayStyle.Flex : DisplayStyle.None;
+            depthButton.EnableInClassList("nrr-depth-button--on", player.Depth3D);
             overlay.style.display = Selected != null && !playing && player.Prepared && player.LastError == null ? DisplayStyle.Flex : DisplayStyle.None;
             if (player.LastError != shownError) { shownError = player.LastError; errorMessage = "Can't play this recording: " + shownError; }
             message.text = Selected == null ? rows.Count == 0 ? "" : "Select a recording"

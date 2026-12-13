@@ -23,10 +23,11 @@ namespace NativeRuntimeRecorder.Tests
         }
 
         void Create(int sampleRate = 48000, string path = null, int frameRate = 30, bool rolling = false, int recentSeconds = RecordingSession.DefaultRecentSeconds,
-            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null, EncoderSettings? encoding = null, int height = 0)
+            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null, EncoderSettings? encoding = null, int height = 0,
+            DepthFormat depth = null)
         {
             session = new RecordingSession(path ?? NewPath("ring") + ".webm", Directory, size, height > 0 ? height : size, frameRate, bitrate, threads, sampleRate, 0, rolling, recentSeconds, tags,
-                RecordingSession.DefaultMinimumFrameRate, encoding);
+                RecordingSession.DefaultMinimumFrameRate, encoding, depth);
             Assert.That(SpinWait.SpinUntil(() => session.Ready || session.Finished, 5000), Is.True);
         }
 
@@ -313,6 +314,85 @@ namespace NativeRuntimeRecorder.Tests
             }
             Assert.That(session.Stopping, Is.False, "Saving recent/manual ranges must leave the same encoder running.");
             Assert.That(session.AudioOverruns, Is.Zero);
+        }
+
+        [Test, Timeout(30000)]
+        public void DepthVideoIsSavedBesideEachRecordingWithMatchingFramesAndPlaysInStep()
+        {
+            var prefix = NewPath("depth");
+            var depth = new DepthFormat { Width = 24, Height = 16, Kbps = 60, Near = .5f, Far = 1000 };
+            Create(path: prefix, rolling: true, size: 64, bitrate: 300, tags: new[] { new KeyValuePair<string, string>("RECORDING_APP", "depth-app") }, depth: depth);
+            var colorBytes = RecordingCapture.FrameBytes(64, 64);
+            Assert.That(session.ColorBytes, Is.EqualTo(colorBytes));
+            var pixels = new byte[colorBytes + RecordingCapture.DepthBytes(24, 16)];
+            Array.Fill(pixels, (byte)128);
+            var samples = new float[1600];
+            ProgressiveRecording recording = null;
+            for (var i = 0; i < 90; ++i)
+            {
+                if (i == 10) recording = session.BeginRecording(prefix + "-manual.webm");
+                if (i == 70) session.EndRecording();
+                if (i == 80) Assert.That(session.SaveRecent(prefix + "-recent.webm"), Is.True);
+                for (var n = 0; n < samples.Length; ++n) samples[n] = (float)Math.Sin((i * 1600 + n) * 2 * Math.PI * 440 / 48000) * .25f;
+                session.PushAudioAt(samples, 1, i / 30.0, 48000, i / 30.0);
+                Array.Fill(pixels, (byte)(i * 2), 0, 64 * 64);
+                // Depth: the left half follows the frame number; the right half has no depth.
+                for (var row = 0; row < 16; ++row)
+                {
+                    Array.Fill(pixels, (byte)(40 + i * 2), colorBytes + row * 24, 12);
+                    Array.Fill(pixels, (byte)DepthVideo.NoDepthLuma, colorBytes + row * 24 + 12, 12);
+                }
+                Submit(i * 1000000L / 30, pixels);
+                WaitEncoded(i + 1);
+            }
+            Assert.That(SpinWait.SpinUntil(() => recording.IsCompleted || recording.FailedError != null, 10000), Is.True);
+            Assert.That(SpinWait.SpinUntil(() => Volatile.Read(ref session.PendingExports) == 0, 5000), Is.True);
+            WaitFinished();
+            Assert.That(recording.FailedError, Is.Null);
+            while (session.Saved.TryDequeue(out var saved)) Assert.That(saved.Error, Is.Null);
+            Assert.That(recording.DepthPath, Is.EqualTo(DepthVideo.PathFor(recording.Path)));
+            foreach (var video in new[] { recording.Path, prefix + "-recent.webm" })
+            {
+                var depthPath = DepthVideo.Find(video);
+                Assert.That(depthPath, Is.Not.Null, video + " has a depth video beside it.");
+                Assert.That(File.Exists(depthPath + ".partial"), Is.False);
+                var text = Encoding.ASCII.GetString(File.ReadAllBytes(depthPath));
+                Assert.That(text, Does.Contain("V_VP9").And.Not.Contain("A_OPUS"), "The depth video is video only.");
+                var tags = RecordingTags.Read(depthPath);
+                Assert.That(tags, Does.Contain(new KeyValuePair<string, string>("RECORDING_APP", "depth-app")), "The depth video carries the recording's tags.");
+                Assert.That(tags, Does.Contain(new KeyValuePair<string, string>(DepthVideo.FormatTag, DepthVideo.Format)));
+                Assert.That(tags, Does.Contain(new KeyValuePair<string, string>(DepthVideo.FarTag, "1000")));
+                Assert.That(RecordingTags.Read(video), Has.No.Member(new KeyValuePair<string, string>(DepthVideo.FormatTag, DepthVideo.Format)));
+            }
+
+            var playback = new WebMPlayback(recording.Path, recording.DepthPath);
+            Assert.That(SpinWait.SpinUntil(() => playback.Ready || playback.Error != null, 10000), Is.True);
+            Assert.That(playback.Error, Is.Null);
+            Assert.That(playback.DepthError, Is.Null);
+            Assert.That((playback.HasDepth, playback.DepthWidth, playback.DepthHeight), Is.EqualTo((true, 24, 16)));
+            var y = new UnityEngine.Texture2D(64, 64, UnityEngine.TextureFormat.R8, false, true);
+            var u = new UnityEngine.Texture2D(32, 32, UnityEngine.TextureFormat.R8, false, true);
+            var v = new UnityEngine.Texture2D(32, 32, UnityEngine.TextureFormat.R8, false, true);
+            var d = new UnityEngine.Texture2D(24, 16, UnityEngine.TextureFormat.R8, false, true);
+            try
+            {
+                foreach (var second in new[] { 1.0, .2, 1.5 })
+                {
+                    playback.Seek(second);
+                    Assert.That(SpinWait.SpinUntil(() => playback.Upload(y, u, v, d), 5000), Is.True);
+                    var frame = 10 + (int)Math.Round(second * 30);
+                    Assert.That(y.GetPixelData<byte>(0)[64 * 32 + 32], Is.EqualTo(frame * 2).Within(6), "Color at " + second);
+                    var depthPixels = d.GetPixelData<byte>(0);
+                    Assert.That(depthPixels[24 * 8 + 4], Is.EqualTo(40 + frame * 2).Within(6), "The depth frame matches the color frame at " + second);
+                    Assert.That(depthPixels[24 * 8 + 20], Is.EqualTo(DepthVideo.NoDepthLuma).Within(4));
+                }
+            }
+            finally
+            {
+                playback.Dispose();
+                UnityEngine.Object.DestroyImmediate(y); UnityEngine.Object.DestroyImmediate(u); UnityEngine.Object.DestroyImmediate(v); UnityEngine.Object.DestroyImmediate(d);
+                foreach (var video in new[] { recording.Path, prefix + "-recent.webm" }) { File.Delete(video); File.Delete(DepthVideo.PathFor(video)); }
+            }
         }
 
         [TestCase(24000), TestCase(44100), TestCase(48000), TestCase(96000)]
