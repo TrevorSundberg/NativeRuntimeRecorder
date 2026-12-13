@@ -23,10 +23,6 @@ namespace NativeRuntimeRecorder
         [Header("Capture")]
         [Tooltip("Keep a rolling history so the last Recent Seconds can be saved at any time.")]
         public bool AlwaysRecording;
-        [Min(16), Tooltip("Output width; a multiple of 8. The screen is scaled to fit.")]
-        public int Width = 1920;
-        [Min(16), Tooltip("Output height; even.")]
-        public int Height = 1080;
         [Range(1, 120)] public int FrameRate = 30;
         [Range(1, 120), Tooltip("Game stalls longer than one frame at this rate are cut from the video and its audio.")]
         public int MinimumFrameRate = RecordingSession.DefaultMinimumFrameRate;
@@ -41,7 +37,8 @@ namespace NativeRuntimeRecorder
 
         [Header("Compression")]
         public VideoRateControl VideoRateControl = VideoRateControl.ConstantBitrate;
-        [Min(1), Tooltip("Target (or, for constrained quality, maximum) video bitrate.")]
+        [Min(1), Tooltip("Target (or, for constrained quality, maximum) video bitrate at 1920x1080. Recordings are always at the " +
+            "captured resolution, and the bitrate scales with their pixel count.")]
         public int VideoKbps = RecordingSession.DefaultVideoKbps;
         [Range(0, 63), Tooltip("Constrained quality level; lower is better quality and larger files.")]
         public int VideoQuality = EncoderSettings.DefaultQuality;

@@ -16,6 +16,10 @@ namespace NativeRuntimeRecorder
     internal sealed class RecordingSession : IDisposable
     {
         internal const int DefaultVideoKbps = 13200;
+
+        // Bitrates are specified for 1920x1080 and scale with the recorded pixel count.
+        internal static int ScaledKbps(int kbpsAt1080p, int width, int height) =>
+            Math.Max(100, (int)Math.Round(kbpsAt1080p * ((double)width * height / (1920 * 1080))));
         internal const int DefaultRecentSeconds = 120;
         internal const int DefaultMinimumFrameRate = 20;
 #if UNITY_EDITOR || UNITY_STANDALONE_WIN || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_ANDROID || UNITY_IOS
@@ -48,7 +52,7 @@ namespace NativeRuntimeRecorder
 
         internal static void ValidateNativeVersion()
         {
-            if (nrr_version() != 3) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
+            if (nrr_version() != 4) throw new InvalidOperationException("Native Runtime Recorder plugin version mismatch.");
         }
 
         internal sealed class Frame
@@ -152,7 +156,7 @@ namespace NativeRuntimeRecorder
             Path = path; this.tempDirectory = tempDirectory;
             this.width = width; this.height = height; this.fps = fps; this.bitrate = bitrate; this.threads = threads;
             SampleRate = sampleRate; StartDspTime = dspTime;
-            for (var i = 0; i < Frames.Length; ++i) Frames[i] = new Frame(width * height * 3 / 2);
+            for (var i = 0; i < Frames.Length; ++i) Frames[i] = new Frame(RecordingCapture.FrameBytes(width, height));
             worker = new Thread(Encode) { IsBackground = true, Name = "Video recording", Priority = ThreadPriority.BelowNormal };
             exporter = new Thread(Export) { IsBackground = true, Name = "Video export", Priority = ThreadPriority.BelowNormal };
             exporter.Start();

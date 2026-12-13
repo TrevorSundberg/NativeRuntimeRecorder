@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+- Recordings are always at the actual resolution, with no scaling or letterboxing, in players, in Play Mode and in the Scene view. The `Width`/`Height` options are removed; `ScreenRecorder.Width`/`Height` and `SceneViewRecorder.Width`/`Height` report the recording's size. Any size from 16 to 16384 works, including odd sizes. After a window resize the rolling buffer restarts at the new size.
+- `VideoKbps` is the rate at 1920×1080 and scales with the recorded pixel count.
+- Native plugin version 4: frames are padded to whole conversion tiles, and only the visible rectangle is encoded.
+
 ## 1.0.1
 
 - Scene view recording in the built-in render pipeline (`Camera.onPostRender`). Built-in, URP and HDRP are covered by a Scene view test.

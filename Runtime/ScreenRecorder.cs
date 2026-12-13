@@ -80,12 +80,18 @@ namespace NativeRuntimeRecorder
         /// what just happened. Manual recordings also start instantly from this buffer.
         /// </summary>
         public bool AlwaysRecording { get; set; }
+        /// <summary>
+        /// The current recording's resolution, 0 when idle. Recordings are always at the screen's own resolution: when the
+        /// screen is resized, the rolling buffer restarts at the new size once it settles, and a manual recording in
+        /// progress keeps its size (fitting the screen into it) until it ends.
+        /// </summary>
+        public int Width { get; private set; }
+        public int Height { get; private set; }
         // Settings apply when the encoder starts: on the next recording, or after AlwaysRecording restarts.
-        public int Width { get; set; } = 1920;
-        public int Height { get; set; } = 1080;
         public int FrameRate { get; set; } = 30;
         /// <summary>Game stalls longer than one frame at this rate are cut from the video (and its audio), keeping recordings watchable.</summary>
         public int MinimumFrameRate { get; set; } = RecordingSession.DefaultMinimumFrameRate;
+        /// <summary>Video bitrate at 1920x1080; scaled by the recorded pixel count.</summary>
         public int VideoKbps { get; set; } = RecordingSession.DefaultVideoKbps;
         /// <summary>libvpx threads; defaults to a quarter of the logical CPUs, 1-8.</summary>
         public int EncoderThreads { get; set; }
@@ -158,7 +164,6 @@ namespace NativeRuntimeRecorder
         public void Apply(RecorderOptions settings)
         {
             AlwaysRecording = settings.AlwaysRecording;
-            Width = settings.Width; Height = settings.Height;
             FrameRate = settings.FrameRate; MinimumFrameRate = settings.MinimumFrameRate;
             VideoKbps = settings.VideoKbps; RecentSeconds = settings.RecentSeconds;
             EncoderThreads = settings.EncoderThreads > 0 ? settings.EncoderThreads : RecorderOptions.DefaultThreads;
@@ -237,12 +242,16 @@ namespace NativeRuntimeRecorder
                 Fail(error);
                 return false;
             }
-            RecordingCapture.ValidateSettings(Width, Height, FrameRate, VideoKbps, EncoderThreads, MinimumFrameRate);
+            lastScreen = (Screen.width, Screen.height);
+            if (!RecordingCapture.IsRecordableSize(Screen.width, Screen.height, out error)) { LastError = error; return false; }
+            Width = Screen.width; Height = Screen.height;
+            var kbps = RecordingSession.ScaledKbps(VideoKbps, Width, Height);
+            RecordingCapture.ValidateSettings(Width, Height, FrameRate, kbps, EncoderThreads, MinimumFrameRate);
             var encoding = Encoding;
             encoding.Validate();
             capture = new RecordingCapture(Width, Height, FrameRate);
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
-            session = new RecordingSession(Path.Combine(scratch, $"buffer-{Guid.NewGuid():N}"), scratch, Width, Height, FrameRate, VideoKbps, EncoderThreads,
+            session = new RecordingSession(Path.Combine(scratch, $"buffer-{Guid.NewGuid():N}"), scratch, Width, Height, FrameRate, kbps, EncoderThreads,
                 AudioSettings.outputSampleRate, AudioSettings.dspTime, true, RecentSeconds, new List<KeyValuePair<string, string>>(Tags).ToArray(), MinimumFrameRate, encoding);
             RestorePacing();
             ApplyPacing();
@@ -308,6 +317,19 @@ namespace NativeRuntimeRecorder
                 nextListenerSearch = Time.unscaledTime + 1;
                 foreach (var candidate in FindObjectsByType<AudioListener>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
                     if (candidate.isActiveAndEnabled) { AttachAudioListener(candidate); break; }
+            }
+            // Restart the rolling buffer at a resized screen's resolution once the size settles; the old buffer
+            // finalizes in the background. A manual recording keeps its size until it ends.
+            var screen = (Screen.width, Screen.height);
+            if (screen != lastScreen) { lastScreen = screen; screenChangedAt = Time.realtimeSinceStartupAsDouble; }
+            if (AlwaysRecording && screen != (Width, Height) && !session.ManualRecording && !session.Stopping &&
+                Time.realtimeSinceStartupAsDouble - screenChangedAt >= .5)
+            {
+                session.Stop();
+                finalizing.Add((session, capture));
+                session = null; capture = null;
+                StartBuffer();
+                return;
             }
             if (!AlwaysRecording && !session.ManualRecording) session.Stop();
             var finished = session.Finished && session.ReadbacksComplete;
@@ -382,9 +404,13 @@ namespace NativeRuntimeRecorder
             return false;
         }
 
+        (int, int) lastScreen;
+        double screenChangedAt;
+
         void ReleaseSession()
         {
             RestorePacing();
+            Width = Height = 0;
             if (audioTap != null) audioTap.Session = null;
             session.Dispose();
             session = null;

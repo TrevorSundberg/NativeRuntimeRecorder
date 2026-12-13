@@ -21,6 +21,8 @@ namespace NativeRuntimeRecorder.Tests
             view.Focus();
             var path = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", $"scene-{Guid.NewGuid():N}.webm");
             Assert.That(SceneViewRecorder.Start(view, path), Is.True, SceneViewRecorder.LastError);
+            var size = (view.camera.pixelWidth, view.camera.pixelHeight);
+            Assert.That((SceneViewRecorder.Width, SceneViewRecorder.Height), Is.EqualTo(size), "Recordings are always at the view's resolution.");
             var start = EditorApplication.timeSinceStartup;
             while (EditorApplication.timeSinceStartup - start < 2)
             {
@@ -33,6 +35,12 @@ namespace NativeRuntimeRecorder.Tests
             Assert.That(SceneViewRecorder.LastError, Is.Null);
             Assert.That(File.Exists(path), Is.True);
             Assert.That(SceneViewRecorder.EncodedFrames, Is.GreaterThan(20), "About 30 fps for two seconds.");
+            using (var playback = new WebMPlayback(path))
+            {
+                while (!playback.Ready && playback.Error == null && EditorApplication.timeSinceStartup - start < 50) yield return null;
+                Assert.That(playback.Error, Is.Null);
+                Assert.That((playback.Width, playback.Height), Is.EqualTo(size), "The file has the view's exact resolution.");
+            }
             File.Delete(path);
         }
     }

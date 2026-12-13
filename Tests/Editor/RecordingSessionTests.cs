@@ -23,9 +23,9 @@ namespace NativeRuntimeRecorder.Tests
         }
 
         void Create(int sampleRate = 48000, string path = null, int frameRate = 30, bool rolling = false, int recentSeconds = RecordingSession.DefaultRecentSeconds,
-            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null, EncoderSettings? encoding = null)
+            int size = 32, int bitrate = 100, int threads = 1, KeyValuePair<string, string>[] tags = null, EncoderSettings? encoding = null, int height = 0)
         {
-            session = new RecordingSession(path ?? NewPath("ring") + ".webm", Directory, size, size, frameRate, bitrate, threads, sampleRate, 0, rolling, recentSeconds, tags,
+            session = new RecordingSession(path ?? NewPath("ring") + ".webm", Directory, size, height > 0 ? height : size, frameRate, bitrate, threads, sampleRate, 0, rolling, recentSeconds, tags,
                 RecordingSession.DefaultMinimumFrameRate, encoding);
             Assert.That(SpinWait.SpinUntil(() => session.Ready || session.Finished, 5000), Is.True);
         }
@@ -142,6 +142,38 @@ namespace NativeRuntimeRecorder.Tests
                 Assert.That(playback.Error, Is.Null);
                 Assert.That((playback.Width, playback.Height, playback.HasAudio), Is.EqualTo((64, 64, true)));
                 Assert.That(playback.Duration, Is.EqualTo(2).Within(.2));
+            }
+            finally
+            {
+                playback.Dispose();
+                File.Delete(path);
+            }
+        }
+
+        [Test, Timeout(30000)]
+        public void OddSizesEncodeAtExactlyTheirResolution()
+        {
+            // Any captured size records as-is: the GPU buffer is padded to whole 8x2 tiles, the encoder reads only the frame.
+            Assert.That(RecordingCapture.FrameBytes(50, 27), Is.EqualTo(56 * 28 * 3 / 2));
+            var path = NewPath("odd") + ".webm";
+            Create(path: path, size: 50, height: 27, bitrate: 300);
+            var pixels = new byte[RecordingCapture.FrameBytes(50, 27)];
+            Array.Fill(pixels, (byte)128);
+            var samples = new float[1600];
+            for (var i = 0; i < 30; ++i)
+            {
+                session.PushAudioAt(samples, 1, i / 30.0, 48000, i / 30.0);
+                Submit(i * 1000000L / 30, pixels);
+                WaitEncoded(i + 1);
+            }
+            WaitFinished();
+            Assert.That(session.Error, Is.Null);
+            var playback = new WebMPlayback(path);
+            try
+            {
+                Assert.That(SpinWait.SpinUntil(() => playback.Ready || playback.Error != null, 10000), Is.True);
+                Assert.That(playback.Error, Is.Null);
+                Assert.That((playback.Width, playback.Height), Is.EqualTo((50, 27)));
             }
             finally
             {

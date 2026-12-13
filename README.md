@@ -60,10 +60,12 @@ Each `RecorderOptions` field is also a `ScreenRecorder` property. Encoder settin
 
 | Group | Settings | Defaults |
 | --- | --- | --- |
-| Capture | `Width`, `Height`, `FrameRate`, `MinimumFrameRate`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`, `CursorSize` | 1920×1080, 30 fps. A stall longer than one frame at 20 fps is cut from the video and audio. 120 s of history. |
-| Video | `VideoRateControl` (constant bitrate, variable bitrate, constrained quality), `VideoKbps`, `VideoQuality` (0–63, constrained quality only), `VideoMinQuantizer`, `VideoMaxQuantizer`, `EncoderSpeed` (5–9), `EncoderThreads`, `KeyframeIntervalSeconds` | Constant 13.2 Mbps, speed 9 (fastest), a quarter of the CPU cores, a keyframe every 2 s |
+| Capture | `FrameRate`, `MinimumFrameRate`, `RecentSeconds`, `OutputDirectory`, `FilePrefix`, `RecordCursor`, `CursorSize` | 30 fps. A stall longer than one frame at 20 fps is cut from the video and audio. 120 s of history. |
+| Video | `VideoRateControl` (constant bitrate, variable bitrate, constrained quality), `VideoKbps` (at 1920×1080), `VideoQuality` (0–63, constrained quality only), `VideoMinQuantizer`, `VideoMaxQuantizer`, `EncoderSpeed` (5–9), `EncoderThreads`, `KeyframeIntervalSeconds` | Constant 13.2 Mbps at 1080p, speed 9 (fastest), a quarter of the CPU cores, a keyframe every 2 s |
 | Audio | `AudioKbps`, `AudioComplexity` (0–10) | 128 kbps, complexity 3 |
 | Frame pacing | `TargetFrameRate`, `DisableVSync`, `RunInBackground` | **Off.** The project's own settings are untouched. |
+
+There is no size setting. Recordings are always at the actual resolution, with no scaling and no bars, in players, in Play Mode and in the Scene view: the screen's (`Screen.width` × `Screen.height`, readable as `ScreenRecorder.Width`/`Height`) or the Scene view's own pixel size. Any size from 16 to 16384 works, odd sizes included. The bitrate scales with the pixel count, so `VideoKbps` is the 1080p rate. When the window is resized, the rolling buffer restarts at the new size once it has settled for half a second. A manual recording in progress keeps the size it started with and fits the resized screen into it until it ends.
 
 Frame pacing is opt-in, because games usually set `Application.targetFrameRate` and vSync themselves. When it is on, each value is set while the recorder is buffering. Afterwards it is restored, but only if the game has not changed it since.
 

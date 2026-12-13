@@ -33,6 +33,11 @@ namespace NativeRuntimeRecorder.Editor
         public static string LastPath { get; private set; }
         public static string LastError { get; private set; }
         public static int EncodedFrames { get; private set; }
+        /// <summary>The current recording's resolution: always the Scene view's own pixel size when the buffer started.</summary>
+        public static int Width { get; private set; }
+        public static int Height { get; private set; }
+        static (int, int) lastViewSize;
+        static double viewResizedAt;
         /// <summary>The Scene view being recorded, or the last one recorded.</summary>
         public static SceneView View => view;
         /// <summary>Shows the recording state over the Scene view; replace it to use your own UI, or set null to hide it.</summary>
@@ -116,17 +121,22 @@ namespace NativeRuntimeRecorder.Editor
                 Debug.LogWarning($"Recording unavailable: {LastError}");
                 return false;
             }
+            // Always record at the Scene view's own resolution.
+            lastViewSize = (view.camera.pixelWidth, view.camera.pixelHeight);
+            if (!RecordingCapture.IsRecordableSize(view.camera.pixelWidth, view.camera.pixelHeight, out error)) { LastError = error; return false; }
             LastError = null;
             EncodedFrames = 0;
             var o = Options;
             var threads = o.EncoderThreads > 0 ? o.EncoderThreads : RecorderOptions.DefaultThreads;
-            RecordingCapture.ValidateSettings(o.Width, o.Height, o.FrameRate, o.VideoKbps, threads, o.MinimumFrameRate);
+            Width = view.camera.pixelWidth; Height = view.camera.pixelHeight;
+            var kbps = RecordingSession.ScaledKbps(o.VideoKbps, Width, Height);
+            RecordingCapture.ValidateSettings(Width, Height, o.FrameRate, kbps, threads, o.MinimumFrameRate);
             var encoding = o.Encoding;
             encoding.Validate();
-            capture = new RecordingCapture(o.Width, o.Height, o.FrameRate);
+            capture = new RecordingCapture(Width, Height, o.FrameRate);
             cursor = new RecordingCursor { Size = o.CursorSize };
             var scratch = Path.Combine(Application.temporaryCachePath, "NativeRuntimeRecorder");
-            session = new RecordingSession(Path.Combine(scratch, $"editor-buffer-{Guid.NewGuid():N}"), scratch, o.Width, o.Height, o.FrameRate, o.VideoKbps,
+            session = new RecordingSession(Path.Combine(scratch, $"editor-buffer-{Guid.NewGuid():N}"), scratch, Width, Height, o.FrameRate, kbps,
                 threads, AudioSettings.outputSampleRate, AudioSettings.dspTime, true, o.RecentSeconds, null, o.MinimumFrameRate, encoding);
             if (AlwaysRefresh && !view.sceneViewState.alwaysRefresh)
             {
@@ -167,6 +177,13 @@ namespace NativeRuntimeRecorder.Editor
             if (session != null)
             {
                 if (view == null || !alwaysRecording && !session.ManualRecording) session.Stop();
+                else if (!session.ManualRecording && !session.Stopping)
+                {
+                    // Restart the rolling buffer at a resized view's resolution once the size settles.
+                    var size = (view.camera.pixelWidth, view.camera.pixelHeight);
+                    if (size != lastViewSize) { lastViewSize = size; viewResizedAt = EditorApplication.timeSinceStartup; }
+                    if (size != (Width, Height) && EditorApplication.timeSinceStartup - viewResizedAt >= .5) session.Stop();
+                }
                 var finished = session.Finished && session.ReadbacksComplete;
                 while (session.Saved.TryDequeue(out var saved))
                 {

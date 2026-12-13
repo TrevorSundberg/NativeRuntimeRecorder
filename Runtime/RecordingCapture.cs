@@ -12,7 +12,7 @@ namespace NativeRuntimeRecorder
         static readonly ProfilerMarker CaptureMarker = new("NativeRuntimeRecorder.CaptureAndReadback");
         readonly ComputeShader conversion;
         readonly ComputeBuffer pixels;
-        readonly int width, height, frameRate;
+        readonly int width, height, layoutWidth, layoutHeight, frameRate;
         long nextCaptureFrame;
         internal RenderTexture Source { get; private set; }
 
@@ -34,18 +34,32 @@ namespace NativeRuntimeRecorder
 
         internal static void ValidateSettings(int width, int height, int frameRate, int bitrate, int threads, int minimumFrameRate = RecordingSession.DefaultMinimumFrameRate)
         {
-            if (width < 16 || height < 16 || width % 8 != 0 || height % 2 != 0 || frameRate < 1 || frameRate > 120 || bitrate < 1 || threads < 1 ||
+            if (width < 16 || height < 16 || width > 16384 || height > 16384 || frameRate < 1 || frameRate > 120 || bitrate < 1 || threads < 1 ||
                 minimumFrameRate < 1 || minimumFrameRate > frameRate)
-                throw new ArgumentOutOfRangeException(nameof(width), "Use even dimensions (width divisible by 8), 1-120 fps, a minimum frame rate from 1 to the frame rate, and positive bitrate/thread count.");
+                throw new ArgumentOutOfRangeException(nameof(width), "Use a 16-16384 pixel source, 1-120 fps, a minimum frame rate from 1 to the frame rate, and positive bitrate/thread count.");
         }
+
+        // A window can be shrunk below what the encoder accepts; that is a temporary state, not a settings error.
+        internal static bool IsRecordableSize(int width, int height, out string error)
+        {
+            error = width < 16 || height < 16 || width > 16384 || height > 16384
+                ? "Cannot record this view: it must be 16-16384 pixels on each side." : null;
+            return error == null;
+        }
+
+        // Frames are converted in 8x2 tiles, so the I420 buffer is padded to whole tiles; the encoder reads only width x height.
+        internal static int FrameBytes(int width, int height) => ((width + 7) & ~7) * ((height + 1) & ~1) * 3 / 2;
 
         internal RecordingCapture(int width, int height, int frameRate)
         {
             this.width = width; this.height = height; this.frameRate = frameRate;
+            layoutWidth = (width + 7) & ~7; layoutHeight = (height + 1) & ~1;
             conversion = UnityEngine.Object.Instantiate(Resources.Load<ComputeShader>("NativeRuntimeRecorderI420"));
-            pixels = new ComputeBuffer(width * height * 3 / 8, sizeof(uint));
-            conversion.SetInt("Width", width);
-            conversion.SetInt("Height", height);
+            pixels = new ComputeBuffer(FrameBytes(width, height) / 4, sizeof(uint));
+            conversion.SetInt("Width", layoutWidth);
+            conversion.SetInt("Height", layoutHeight);
+            conversion.SetInt("FrameWidth", width);
+            conversion.SetInt("FrameHeight", height);
             conversion.SetInt("LinearInput", QualitySettings.activeColorSpace == ColorSpace.Linear ? 1 : 0);
             conversion.SetBuffer(0, "Output", pixels);
         }
@@ -80,7 +94,7 @@ namespace NativeRuntimeRecorder
             if (pointer.HasValue) cursor.Draw(Source, sourceWidth, sourceHeight, pointer.Value,
                 viewport == null && SystemInfo.graphicsUVStartsAtTop);
             RenderTexture.active = previous;
-            conversion.Dispatch(0, (width * height / 16 + 127) / 128, 1, 1);
+            conversion.Dispatch(0, (layoutWidth * layoutHeight / 16 + 127) / 128, 1, 1);
             frame.Request = AsyncGPUReadback.RequestIntoNativeArray(ref frame.Pixels, pixels, frame.Completed);
         }
 

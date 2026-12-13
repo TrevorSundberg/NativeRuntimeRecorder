@@ -39,14 +39,14 @@ namespace NativeRuntimeRecorder.Tests
             source.Play();
 
             var recorder = ScreenRecorder.Instance;
-            recorder.Width = 640;
-            recorder.Height = 360;
+            var screen = (Screen.width, Screen.height);
             string saved = null, failed = null;
             recorder.Saved += path => saved = path;
             recorder.Failed += message => failed = message;
             var path = Path.Combine(Path.GetTempPath(), "NativeRuntimeRecorderTests", $"screen-{System.Guid.NewGuid():N}.webm");
             Assert.That(recorder.StartRecordingTo(path), Is.True, recorder.LastError);
             Assert.That(recorder.IsRecording, Is.True);
+            Assert.That((recorder.Width, recorder.Height), Is.EqualTo(screen), "Recordings are always at the screen's resolution.");
 
             var start = Time.realtimeSinceStartup;
             var frames = 0;
@@ -69,6 +69,12 @@ namespace NativeRuntimeRecorder.Tests
             var text = Encoding.ASCII.GetString(File.ReadAllBytes(saved));
             Assert.That(text, Does.Contain("V_VP9").And.Contain("A_OPUS"));
             Assert.That(recorder.Status.State, Is.EqualTo(RecordingStatus.Kind.Saved));
+            using (var playback = new WebMPlayback(saved))
+            {
+                while (!playback.Ready && playback.Error == null && Time.realtimeSinceStartup - start < 50) yield return null;
+                Assert.That(playback.Error, Is.Null);
+                Assert.That((playback.Width, playback.Height), Is.EqualTo(screen), "The file has the screen's exact resolution.");
+            }
             File.Delete(saved);
         }
 
@@ -97,8 +103,6 @@ namespace NativeRuntimeRecorder.Tests
             scene = new GameObject("Recording fixture", typeof(Camera), typeof(AudioListener));
             PlayTone(scene);
             var recorder = ScreenRecorder.Instance;
-            recorder.Width = 320;
-            recorder.Height = 180;
             var saved = new List<string>();
             string failed = null;
             recorder.Saved += saved.Add;
@@ -115,9 +119,9 @@ namespace NativeRuntimeRecorder.Tests
             while (saved.Count < 2 && failed == null && Time.realtimeSinceStartup - start < 60) yield return null;
             Assert.That(failed, Is.Null);
             Assert.That(saved, Is.EquivalentTo(new[] { Path.GetFullPath(paths[0]), Path.GetFullPath(paths[1]) }));
-            var y = new Texture2D(320, 180, TextureFormat.R8, false, true);
-            var u = new Texture2D(160, 90, TextureFormat.R8, false, true);
-            var v = new Texture2D(160, 90, TextureFormat.R8, false, true);
+            var y = new Texture2D(Screen.width, Screen.height, TextureFormat.R8, false, true);
+            var u = new Texture2D((Screen.width + 1) / 2, (Screen.height + 1) / 2, TextureFormat.R8, false, true);
+            var v = new Texture2D(u.width, u.height, TextureFormat.R8, false, true);
             try
             {
                 foreach (var path in saved)
@@ -156,7 +160,7 @@ namespace NativeRuntimeRecorder.Tests
                 QualitySettings.vSyncCount = 1;
                 var recorder = ScreenRecorder.Instance;
                 recorder.Saved += saved.Add;
-                recorder.Apply(new RecorderOptions { Width = 320, Height = 180, TargetFrameRate = 40, DisableVSync = true });
+                recorder.Apply(new RecorderOptions { TargetFrameRate = 40, DisableVSync = true });
                 Assert.That((Application.targetFrameRate, QualitySettings.vSyncCount), Is.EqualTo((50, 1)), "Nothing changes until recording starts.");
                 var start = Time.realtimeSinceStartup;
 
@@ -187,8 +191,6 @@ namespace NativeRuntimeRecorder.Tests
             if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
             scene = new GameObject("Recording fixture", typeof(Camera), typeof(AudioListener));
             var recorder = ScreenRecorder.Instance;
-            recorder.Width = 320;
-            recorder.Height = 180;
             recorder.AlwaysRecording = true;
             string saved = null, failed = null;
             recorder.Saved += path => saved = path;
