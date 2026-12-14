@@ -26,20 +26,17 @@ namespace NativeRuntimeRecorder
         AudioSource audioSource;
         AudioClip streamedAudio;
         WebMPlayback webm;
-        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V"), DepthProperty = Shader.PropertyToID("_Depth"),
-            RefinedProperty = Shader.PropertyToID("_Refined"), OffsetProperty = Shader.PropertyToID("_Offset"), FocusProperty = Shader.PropertyToID("_Focus"),
-            StepsProperty = Shader.PropertyToID("_Steps"), EdgeBlurProperty = Shader.PropertyToID("_EdgeBlur"), AspectProperty = Shader.PropertyToID("_Aspect"),
-            FilterRadiusProperty = Shader.PropertyToID("_FilterRadius"), ColorWeightProperty = Shader.PropertyToID("_ColorWeight");
+        static readonly int UProperty = Shader.PropertyToID("_U"), VProperty = Shader.PropertyToID("_V");
         Texture2D y, u, v, depthPlane;
-        Material conversion, depthViewMaterial;
+        Material conversion;
         RenderTexture texture;
-        // With a depth video: the decoded picture, and its depth rebuilt at the picture's resolution, which the 3D view combines.
-        RenderTexture color, refined;
-        bool refinedCurrent, composeNeeded;
+        // With a depth video: the decoded picture, which the 3D view draws into the output.
+        RenderTexture color;
+        DepthView view3D;
+        bool composeNeeded;
         Vector2 tilt;
         // What the output shows, to redraw only when something changed (the tilt, or a setting changed in place).
-        (Vector2 offset, float focus, float edgeBlur, int steps) shown = (new Vector2(float.NaN, 0), 0, 0, 0);
-        (float filterRadius, float colorWeight, float focus) refinedWith;
+        (Vector2 tilt, float maxAngle, float fieldOfView, float depthScale, float focus, float edgeBlur, float edgeThreshold) shown = (new Vector2(float.NaN, 0), 0, 0, 0, 0, 0, 0);
         double lastTiltUpdate;
         string depthSource;
         UnityWebRequest download;
@@ -235,7 +232,7 @@ namespace NativeRuntimeRecorder
             webm?.Dispose(); webm = null;
             if (temporaryFile != null) { File.Delete(temporaryFile); temporaryFile = null; }
             if (depthSource != null) { File.Delete(depthSource); depthSource = null; }
-            refinedCurrent = false; tilt = Vector2.zero; shown.offset = new Vector2(float.NaN, 0);
+            view3D?.Invalidate(); tilt = Vector2.zero; shown.tilt = new Vector2(float.NaN, 0);
             baseTime = Duration = 0; source = null; LastError = null;
             ClearTexture(); Publish();
         }
@@ -286,7 +283,7 @@ namespace NativeRuntimeRecorder
                     // With depth the picture goes to its own texture, which the 3D view composes into the output.
                     Graphics.Blit(y, webm.HasDepth ? color : texture, conversion);
                     RenderTexture.active = previous;
-                    refinedCurrent = false; composeNeeded = true;
+                    view3D?.Invalidate(); composeNeeded = true;
                 }
                 if (webm.HasDepth) Compose();
                 if (!prepared || seeking)
@@ -321,15 +318,14 @@ namespace NativeRuntimeRecorder
             {
                 Discard(depthPlane);
                 depthPlane = Plane(webm.DepthWidth, webm.DepthHeight);
-                if (depthViewMaterial == null) depthViewMaterial = new Material(Resources.Load<Shader>("NativeRuntimeRecorderDepthView"));
             }
             if (webm.HasDepth && (color == null || color.width != webm.Width || color.height != webm.Height))
             {
-                ReleaseTexture(ref color); ReleaseTexture(ref refined);
+                ReleaseTexture(ref color);
                 color = new RenderTexture(webm.Width, webm.Height, 0) { name = "Recording player color" };
-                refined = new RenderTexture(webm.Width, webm.Height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "Recording player depth" };
-                color.Create(); refined.Create();
-                refinedCurrent = false;
+                color.Create();
+                view3D?.Dispose();
+                view3D = new DepthView(webm.Width, webm.Height);
             }
             if (y != null && y.width == webm.Width && y.height == webm.Height) return;
             Discard(y); Discard(u); Discard(v);
@@ -346,38 +342,19 @@ namespace NativeRuntimeRecorder
             var target = depth3D ? Vector2.ClampMagnitude(new Vector2(Mathf.Clamp(TiltTarget.x, -1, 1), Mathf.Clamp(TiltTarget.y, -1, 1)), 1.5f) : Vector2.zero;
             tilt = depthView.Smoothing > 0 ? Vector2.Lerp(tilt, target, 1 - Mathf.Exp(-elapsed / depthView.Smoothing)) : target;
             if ((tilt - target).sqrMagnitude < 1e-8f) tilt = target;
-            var offset = depthView.Offset(tilt, (float)color.width / color.height);
-            var view = (offset, depthView.Focus, depthView.EdgeBlur, depthView.Steps(offset, color.width, color.height));
-            var refine = (depthView.FilterRadius, depthView.ColorWeight, depthView.Focus);
-            if (refine != refinedWith) { refinedWith = refine; refinedCurrent = false; composeNeeded = true; }
+            // Straight on (any point moving less than a quarter pixel), the picture is exactly the video.
+            var turned = view3D.Supported && depthView.Motion(tilt, (float)color.width / color.height) * color.height >= .25f;
+            var view = (turned ? tilt : Vector2.zero, depthView.MaxAngle, depthView.FieldOfView, depthView.DepthScale, depthView.Focus, depthView.EdgeBlur, depthView.EdgeThreshold);
+            if (view3D.Stale(depthView)) composeNeeded = true;
             if (!composeNeeded && view.Equals(shown)) return;
             composeNeeded = false; shown = view;
             var previous = RenderTexture.active;
-            if (offset == Vector2.zero) Graphics.Blit(color, texture);
-            else
-            {
-                var material = depthViewMaterial;
-                if (!refinedCurrent)
-                {
-                    material.SetTexture(DepthProperty, depthPlane);
-                    material.SetFloat(FilterRadiusProperty, depthView.FilterRadius);
-                    material.SetFloat(ColorWeightProperty, depthView.ColorWeight);
-                    material.SetFloat(FocusProperty, depthView.Focus);
-                    Graphics.Blit(color, refined, material, 0);
-                    refinedCurrent = true;
-                }
-                material.SetTexture(RefinedProperty, refined);
-                material.SetVector(OffsetProperty, offset);
-                material.SetFloat(FocusProperty, depthView.Focus);
-                material.SetFloat(StepsProperty, view.Item4);
-                material.SetFloat(EdgeBlurProperty, depthView.EdgeBlur);
-                material.SetFloat(AspectProperty, (float)color.width / color.height);
-                Graphics.Blit(color, texture, material, 1);
-            }
+            if (turned) view3D.Draw(depthView, tilt, color, depthPlane, webm.DepthFarthest, texture);
+            else Graphics.Blit(color, texture);
             RenderTexture.active = previous;
         }
 
-        static void ReleaseTexture(ref RenderTexture target)
+        internal static void ReleaseTexture(ref RenderTexture target)
         {
             if (target == null) return;
             target.Release(); Discard(target); target = null;
@@ -414,12 +391,12 @@ namespace NativeRuntimeRecorder
             webm?.Dispose(); webm = null;
             if (temporaryFile != null) { File.Delete(temporaryFile); temporaryFile = null; }
             if (depthSource != null) { File.Delete(depthSource); depthSource = null; }
-            Discard(streamedAudio); Discard(y); Discard(u); Discard(v); Discard(depthPlane); Discard(conversion); Discard(depthViewMaterial);
-            ReleaseTexture(ref color); ReleaseTexture(ref refined);
+            Discard(streamedAudio); Discard(y); Discard(u); Discard(v); Discard(depthPlane); Discard(conversion);
+            ReleaseTexture(ref color); view3D?.Dispose(); view3D = null;
             texture.Release(); Discard(texture); texture = null;
         }
 
-        static void Discard(UnityEngine.Object target)
+        internal static void Discard(UnityEngine.Object target)
         {
             if (target == null) return;
             if (Application.isPlaying) Destroy(target); else DestroyImmediate(target);

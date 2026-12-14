@@ -42,8 +42,11 @@ namespace NativeRuntimeRecorder.Tests
             internal readonly ManualResetEventSlim PartGate = new(true);
             internal readonly ConcurrentQueue<string> Checked = new();
             internal readonly ConcurrentDictionary<string, long> Stored = new();
-            // Depth video uploads: their hash, and the recording each names.
-            internal readonly ConcurrentDictionary<string, string> DepthOf = new();
+            // Each upload's depth video parts, by upload ID or hash; DepthParts is the most recently started upload's.
+            readonly ConcurrentDictionary<string, ConcurrentDictionary<int, byte[]>> depthUploads = new();
+            internal volatile ConcurrentDictionary<int, byte[]> DepthParts = new();
+            // The depth video each completion declared, by recording hash.
+            internal readonly ConcurrentDictionary<string, (string hash, long size)> CompletedDepth = new();
             internal readonly ConcurrentQueue<string> Completed = new();
             internal int MissingProgressive, NotFound;
             internal long CompletedSize;
@@ -87,9 +90,12 @@ namespace NativeRuntimeRecorder.Tests
                 var body = memory.ToArray();
                 var path = request.Url.AbsolutePath;
                 // Progressive uploads use /api/videos/uploads/<id>/...; finished files use /api/videos/<hash>/... .
-                var match = Regex.Match(path, "^/api/videos/(?:uploads/([a-f0-9]{32})|([a-f0-9]{64}))/(upload|parts/([0-9]+)|complete)$");
+                // A recording's depth video uploads in its session: /depth/parts/<n>.
+                var match = Regex.Match(path, "^/api/videos/(?:uploads/([a-f0-9]{32})|([a-f0-9]{64}))/(upload|(depth/)?parts/([0-9]+)|complete)$");
                 var progressive = match.Groups[1].Success;
-                var parts = uploads.GetOrAdd(progressive ? match.Groups[1].Value : match.Groups[2].Value, _ => new ConcurrentDictionary<int, byte[]>());
+                var key = progressive ? match.Groups[1].Value : match.Groups[2].Value;
+                var parts = uploads.GetOrAdd(key, _ => new ConcurrentDictionary<int, byte[]>());
+                var depthParts = depthUploads.GetOrAdd(key, _ => new ConcurrentDictionary<int, byte[]>());
                 if (!match.Success || progressive && !Progressive)
                 {
                     if (progressive) Interlocked.Increment(ref MissingProgressive);
@@ -101,43 +107,53 @@ namespace NativeRuntimeRecorder.Tests
                     // Starts a finished file's upload, or reports what became of it.
                     var hash = match.Groups[2].Value;
                     Checked.Enqueue(hash);
-                    var depthOf = Regex.Match(Encoding.UTF8.GetString(body), "\"depthOf\":\"([a-f0-9]{64})\"");
-                    if (depthOf.Success) DepthOf[hash] = depthOf.Groups[1].Value;
+                    if (Encoding.UTF8.GetString(body).Contains("depthOf")) Errors.Enqueue("A depth video uploaded on its own");
                     if (Rejection != null) Reply(context, 415, Rejection);
                     else if (Stored.TryGetValue(hash, out var size))
                         Reply(context, Validated ? 200 : 202, Validated ? "{\"complete\":true,\"size\":" + size + "}" : "{\"validating\":true,\"size\":" + size + "}");
-                    else Reply(context, 200, Plan(parts));
+                    else Reply(context, 200, Plan(parts, depthParts));
                 }
                 else if (match.Groups[3].Value == "upload")
                 {
                     App = Regex.Match(Encoding.UTF8.GetString(body), "\"app\":\"([^\"]*)\"").Groups[1].Value;
-                    Reply(context, 200, Plan(parts));
+                    Reply(context, 200, Plan(parts, depthParts));
                 }
-                else if (match.Groups[4].Success)
+                else if (match.Groups[5].Success)
                 {
                     PartGate.Wait();
-                    var number = int.Parse(match.Groups[4].Value);
+                    var number = int.Parse(match.Groups[5].Value);
+                    var depth = match.Groups[4].Success;
+                    var received = depth ? depthParts : parts;
                     if (body.Length == 0 || body.Length > 8388608) Errors.Enqueue("Bad part length " + body.Length);
-                    if (parts.TryGetValue(number, out var prior) && !prior.SequenceEqual(body)) Errors.Enqueue("Part " + number + " changed");
-                    parts[number] = body; PartTimes.TryAdd(number, Now);
+                    if (received.TryGetValue(number, out var prior) && !prior.SequenceEqual(body)) Errors.Enqueue((depth ? "Depth part " : "Part ") + number + " changed");
+                    received[number] = body;
+                    if (!depth) PartTimes.TryAdd(number, Now);
                     Reply(context, 200, "{\"receivedPart\":" + number + "}");
                 }
                 else
                 {
                     var json = Encoding.UTF8.GetString(body);
+                    // The recording's hash and size come first; the depth video, if any, follows as "depth":{"hash","size"}.
                     CompletedHash = Regex.Match(json, "\"hash\":\"([a-f0-9]{64})\"").Groups[1].Value;
                     CompletedSize = long.Parse(Regex.Match(json, "\"size\":([0-9]+)").Groups[1].Value);
+                    var declared = Regex.Match(json, "\"depth\":\\{\"hash\":\"([a-f0-9]{64})\",\"size\":([0-9]+)\\}");
+                    if (declared.Success)
+                    {
+                        CompletedDepth[CompletedHash] = (declared.Groups[1].Value, long.Parse(declared.Groups[2].Value));
+                        if (depthParts.Values.Sum(part => (long)part.Length) != CompletedDepth[CompletedHash].size) Errors.Enqueue("Depth parts do not add up to the declared size");
+                    }
+                    else if (!depthParts.IsEmpty) Errors.Enqueue("Depth parts sent but no depth video declared");
                     Stored[CompletedHash] = CompletedSize;
                     Completed.Enqueue(CompletedHash);
                     Reply(context, 202, "{\"validating\":true,\"size\":" + CompletedSize + "}");
                 }
             }
 
-            string Plan(ConcurrentDictionary<int, byte[]> parts)
+            string Plan(ConcurrentDictionary<int, byte[]> parts, ConcurrentDictionary<int, byte[]> depthParts)
             {
-                Parts = parts;
+                Parts = parts; DepthParts = depthParts;
                 return "{\"complete\":false,\"chunkSize\":8388608,\"nextPart\":1,\"parallelParts\":3,\"uploadedParts\":[" +
-                    string.Join(",", parts.Keys.OrderBy(key => key)) + "]}";
+                    string.Join(",", parts.Keys.OrderBy(key => key)) + "],\"depthParts\":[" + string.Join(",", depthParts.Keys.OrderBy(key => key)) + "]}";
             }
 
             static void Reply(HttpListenerContext context, int status, string json)
@@ -237,10 +253,11 @@ namespace NativeRuntimeRecorder.Tests
             Directory.Delete(directory, true);
         }
 
-        // A recording's depth video is part of its entry: it uploads after the recording itself, naming it, and only then is
-        // the entry synced. The library and uploader list the recording alone.
+        // A recording's depth video is part of its entry and of its upload: its parts go in the recording's own session after
+        // the recording's, and one completion names both, so the service accepts or refuses the pair together. The library and
+        // uploader list the recording alone.
         [UnityTest, Timeout(120000)]
-        public IEnumerator DepthVideoUploadsWithItsRecordingAsOneEntry()
+        public IEnumerator DepthVideoUploadsInItsRecordingsSessionAsOneEntry()
         {
             if (!ScreenRecorder.IsSupported(out var error)) Assert.Ignore(error);
             service = new FakeService();
@@ -264,12 +281,15 @@ namespace NativeRuntimeRecorder.Tests
             yield return WaitFor(() => entry.State is UploadState.Synced or UploadState.Rejected or UploadState.WaitingToRetry, 60);
             Assert.That(entry.State, Is.EqualTo(UploadState.Synced), Describe(uploader));
             Assert.That(uploader.Recordings.Count(value => value.Path.StartsWith(directory)), Is.EqualTo(1), "The depth video has no entry of its own.");
+            var depth = File.ReadAllBytes(depthPath);
             string depthHash;
             using (var stream = File.OpenRead(depthPath)) depthHash = RecordingUploader.Hash(stream, default);
-            Assert.That(service.DepthOf.TryGetValue(depthHash, out var owner), Is.True, "The depth video was uploaded by its hash.");
-            Assert.That(owner, Is.EqualTo(entry.Hash), "It names its recording.");
-            Assert.That(service.Stored[depthHash], Is.EqualTo(new FileInfo(depthPath).Length));
-            Assert.That(service.Completed.ToArray(), Is.EqualTo(new[] { entry.Hash, depthHash }), "The recording completes first.");
+            Assert.That(service.Completed.ToArray(), Is.EqualTo(new[] { entry.Hash }), "One completion, for the pair.");
+            Assert.That(service.CompletedDepth.TryGetValue(entry.Hash, out var declared), Is.True, "The completion names the depth video.");
+            Assert.That(declared, Is.EqualTo((depthHash, (long)depth.Length)));
+            Assert.That(service.DepthParts.OrderBy(part => part.Key).SelectMany(part => part.Value).SequenceEqual(depth), Is.True,
+                "Its parts, sent in the recording's session, reassemble it.");
+            Assert.That(service.Checked.Distinct(), Is.EqualTo(new[] { entry.Hash }), "Nothing is uploaded or checked under the depth video's own hash.");
             Assert.That(service.Errors, Is.Empty);
 
             var library = new RecordingLibrary(directory);

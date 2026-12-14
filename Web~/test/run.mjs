@@ -66,7 +66,9 @@ software = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render/i.test(
 console.log(`# WebGL: ${renderer}${software ? " (software)" : ""}`);
 
 let failures = 0;
+// ONLY=text runs just the tests whose names contain it.
 async function test(name, body) {
+  if (process.env.ONLY && !name.includes(process.env.ONLY)) return;
   current = name;
   try { await body(); console.log(`ok - ${name}`); }
   catch (error) { failures++; console.log(`not ok - ${name}\n  ${error.stack ?? error}`); }
@@ -108,6 +110,27 @@ function square(image, top, bottom, from = 0, to = image.width) {
   return [bestStart, best];
 }
 const band = [140 + 12, 140 + 80 - 12]; // The square's rows at 640x360, inset.
+// Depths of the fixture (see make-fixtures.sh): the square, luma 200, and the background, luma 40.
+const squareDepth = (200 - 32) / 203, backgroundDepth = (40 - 32) / 203;
+// Where the camera puts a column of the 640x360 picture at a depth, as the shaders do, in pixels: the library's own project.
+const projectedX = (x, depth, tilt) => page.evaluate(async ({ x, depth, tilt }) => {
+  const { camera, project } = await import("../dist/depth-video.js");
+  return project(camera(player.settings, tilt[0], tilt[1], 640 / 360), x / 640, 0.5, depth)[0] * 640;
+}, { x, depth, tilt });
+// Turned fully right (as the tests turn the fixture: max-angle 10), how wide the camera draws the square (80 pixels flat)
+// whose left edge it draws at x: the card turns in perspective, so the side swinging away narrows. "Whole" is that, less
+// the pixel or two of edge that depth filtering softens on each side.
+let widths;
+async function whole(run, x) {
+  widths ??= await page.evaluate(async depth => {
+    const { camera, defaults, project } = await import("../dist/depth-video.js");
+    const view = camera({ ...defaults, maxAngle: 10 }, 1, 0, 640 / 360), at = x => project(view, x / 640, 0.5, depth)[0] * 640;
+    return [...Array(561).keys()].map(x => [at(x), at(x + 80) - at(x)]);
+  }, squareDepth);
+  const width = widths.reduce((best, entry) => Math.abs(entry[0] - x) < Math.abs(best[0] - x) ? entry : best)[1];
+  // Not narrower than either way it may be drawn: turned, or flat (playback held for depth, or the view not yet drawn).
+  return run >= Math.min(80, width) - 6;
+}
 const fixture = `<depth-video depth-src="fixtures/clip.depth.webm" max-angle="10" smoothing="0"><video muted playsinline preload="auto" src="fixtures/clip.webm"></video></depth-video>`;
 
 await test("loads depth and shows the 3D button, on", async () => {
@@ -120,6 +143,38 @@ await test("straight on, the picture is the video itself", async () => {
   await seek(1);
   const state = await page.evaluate(() => ({ canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display, position: player.video.style.objectPosition }));
   assert(state.canvas === "none" && state.position === "", JSON.stringify(state));
+});
+
+await test("straight on, the 3D view's own drawing is the picture exactly, across its depth edges", async () => {
+  // Turned once, so the view's canvas is sized to the picture.
+  await page.evaluate(() => { player.tiltTarget = [1, 0]; });
+  await frames(4); await shown();
+  await page.evaluate(() => { player.tiltTarget = [0, 0]; });
+  await frames(4);
+  for (const time of [0.5, 1.37]) {
+    await seek(time);
+    const result = await page.evaluate(() => {
+      const renderer = player.renderer, gl = renderer.gl, { width, height } = gl.canvas;
+      renderer.draw(player.settings, [0, 0], [0, 0, width, height], [1, 0, 1]);
+      const drawn = new Uint8Array(width * height * 4), picture = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, drawn);
+      // The picture as uploaded (rows top-down; the canvas reads bottom-up).
+      const framebuffer = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, renderer.color, 0);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, picture);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(framebuffer);
+      let different = 0, first = "";
+      for (let y = 0; y < height; ++y) for (let x = 0; x < width; ++x) {
+        const a = ((height - 1 - y) * width + x) * 4, b = (y * width + x) * 4;
+        if (drawn[a] !== picture[b] || drawn[a + 1] !== picture[b + 1] || drawn[a + 2] !== picture[b + 2]) { if (!different++) first = `${x},${y}: ${drawn.slice(a, a + 3)} vs ${picture.slice(b, b + 3)}`; }
+      }
+      return { width, height, video: [player.video.videoWidth, player.video.videoHeight], different, first };
+    });
+    assert(result.width === result.video[0] && result.height === result.video[1], `canvas ${result.width}x${result.height}, video ${result.video}`);
+    assert(result.different === 0, `straight on at ${time}, ${result.different} pixels differ from the picture (first ${result.first})`);
+  }
 });
 
 await test("turned, the near square moves against the background and stays whole, at any frame", async () => {
@@ -137,12 +192,90 @@ await test("turned, the near square moves against the background and stays whole
     assert(state.canvas === "block" && state.position.startsWith("-100000px"), JSON.stringify(state));
     const turned = await capture();
     const [x, run] = square(turned, ...band, Math.max(0, flatX - 40), Math.min(640, flatX + 120));
-    // Depth 200: v = 0.83, 0.33 in front of the focus; offset -0.5 sin(10°) / (16/9) = -0.049: 10 pixels left, less the
-    // pixel or two of edge that depth filtering softens.
-    assert(x - flatX <= -6 && x - flatX >= -12, `turned square at ${time}: ${x}, flat ${flatX}`);
-    assert(run >= 74, `the square split at ${time} (depth out of step): ${run} columns`);
-    console.log(`  # ${time}s: square ${flatX} -> ${x}, ${run} columns`);
+    // The square's left edge is where the camera puts it (within a pixel or two of edge that depth filtering softens): in
+    // front of the focus, it moves left of the background behind it.
+    const expectedX = await projectedX(flatX, squareDepth, [1, 0]), behindX = await projectedX(flatX, backgroundDepth, [1, 0]);
+    assert(expectedX < behindX - 4 && Math.abs(x - expectedX) <= 2.5, `turned square at ${time}: ${x}, ${expectedX.toFixed(1)} expected, flat ${flatX}, background there ${behindX.toFixed(1)}`);
+    assert(await whole(run, x), `the square split at ${time} (depth out of step): ${run} columns`);
+    console.log(`  # ${time}s: square ${flatX} -> ${x} (${expectedX.toFixed(1)} expected), ${run} columns`);
   }
+});
+
+await test("turned far, the edge it uncovers is the picture mirrored and blurred, never empty", async () => {
+  // Anything empty would show the video's background (what the view clears to) or, if transparent, the page's: both a
+  // color the picture never has in a 3x3 block.
+  const empty = [37, 141, 77];
+  const markup = edgeBlur => `<depth-video depth-src="fixtures/clip.depth.webm" max-angle="20" smoothing="0" edge-blur="${edgeBlur}"><video muted playsinline preload="auto" src="fixtures/clip.webm" style="background: rgb(${empty})"></video></depth-video>`;
+  await page.evaluate(empty => { document.body.style.background = `rgb(${empty})`; }, empty);
+  const views = {};
+  try {
+    for (const edgeBlur of [0, 4]) {
+      await mount(markup(edgeBlur));
+      await page.evaluate(() => { player.tiltTarget = [0, 0]; });
+      await seek(0.5);
+      views.flat ??= await capture();
+      await page.evaluate(() => { player.tiltTarget = [-1, 0]; });
+      await frames(4); await shown();
+      views[edgeBlur] = await capture();
+    }
+  } finally { await page.evaluate(() => { document.body.style.background = ""; }); }
+  const { flat } = views, sharp = views[0], blurred = views[4], width = flat.width, height = flat.height;
+  const isEmpty = (view, x, y) => { const p = view.at(Math.min(width - 1, Math.max(0, x)), Math.min(height - 1, Math.max(0, y))); return p.every((c, i) => Math.abs(c - empty[i]) <= 2); };
+  for (const view of [sharp, blurred]) for (let y = 0; y < height; ++y) for (let x = 0; x < width; ++x)
+    assert(![-1, 0, 1].every(dy => [-1, 0, 1].every(dx => isEmpty(view, x + dx, y + dy))), `empty at ${x},${y}`);
+  // Where each pixel of the far background near the right edge comes from in the picture (texture coordinates, beyond 1
+  // past its edge): the camera's projection, inverted.
+  const columns = [...Array(160).keys()].map(i => width - 160 + i), rows = [...Array(height).keys()].filter(y => y % 3 === 0);
+  const sources = await page.evaluate(async ({ columns, rows, width, height, depth }) => {
+    const { camera, project } = await import("../dist/depth-video.js");
+    const view = camera(player.settings, -1, 0, width / height);
+    return columns.map(x => rows.map(y => {
+      const u = (x + 0.5) / width, v = (y + 0.5) / height;
+      let su = u, sv = v;
+      for (let i = 0; i < 40; ++i) { const [pu, pv] = project(view, su, sv, depth); su += u - pu; sv += v - pv; }
+      return [su, sv];
+    }));
+  }, { columns, rows, width, height, depth: backgroundDepth });
+  const mean = values => values.reduce((a, b) => a + b, 0) / values.length;
+  const clampTo = (value, size) => Math.min(size - 1, Math.max(0, value));
+  const mirror = t => { const m = ((t % 2) + 2) % 2; return m > 1 ? 2 - m : m; };
+  const delta = (p, q) => (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) + Math.abs(p[2] - q[2])) / 3;
+  // How far a column of a view is from the flat picture at the given source pixels, a pixel either way.
+  const off = (view, c, source) => mean(rows.map((y, r) => {
+    const [sx, sy] = source(...sources[c][r]);
+    return Math.min(...[-1, 0, 1].map(d => delta(view.at(columns[c], y), flat.at(clampTo(sx + d, width), clampTo(sy, height)))));
+  }));
+  const mirrored = (su, sv) => [Math.floor(mirror(su) * width), Math.floor(mirror(sv) * height)];
+  const clamped = (su, sv) => [Math.floor(su * width), Math.floor(mirror(sv) * height)];
+  const wrapped = (su, sv) => [Math.floor((su % 1) * width), Math.floor(mirror(sv) * height)];
+  const inside = [], beyond = [];
+  columns.forEach((x, c) => { const su = sources[c][rows.length >> 1][0]; if (su < 1 - 4 / width) inside.push(c); else if (su > 1 + 2 / width) beyond.push(c); });
+  assert(inside.length >= 20 && beyond.length >= 20, `turned 20°, ${beyond.length} columns beyond the edge, ${inside.length} inside`);
+  // Inside, the background is where the camera puts it.
+  const placed = mean(inside.map(c => off(sharp, c, mirrored)));
+  assert(placed < 10, `the turned background is not where the camera puts it: ${placed.toFixed(1)}`);
+  // Beyond the frame's edge the view shows the picture mirrored there.
+  const fromMirror = mean(beyond.map(c => off(sharp, c, mirrored))), fromClamp = mean(beyond.map(c => off(sharp, c, clamped))), fromWrap = mean(beyond.map(c => off(sharp, c, wrapped)));
+  assert(fromMirror < 12 && fromMirror < fromClamp / 2 && fromMirror < fromWrap / 2,
+    `the uncovered edge is not the mirrored picture: mirrored ${fromMirror.toFixed(1)}, clamped ${fromClamp.toFixed(1)}, wrapped ${fromWrap.toFixed(1)}`);
+  // edge-blur softens only beyond the frame, more the farther out: the picture loses detail there, and nothing inside
+  // changes. Pixel by pixel, by where each comes from.
+  const pixels = { inside: [], near: [], far: [] };
+  columns.forEach((x, c) => rows.forEach((y, r) => {
+    if (y + 1 >= height || x + 1 >= width) return;
+    const [su, sv] = sources[c][r], margin = 3 / width;
+    if (su > margin && su < 1 - margin && sv > margin && sv < 1 - margin) pixels.inside.push([x, y]);
+    else if (su > 1 + 2 / width && sv > 0.02 && sv < 0.98) (su < 1.08 ? pixels.near : pixels.far).push([x, y]);
+  }));
+  const detail = (view, group) => mean(group.map(([x, y]) => delta(view.at(x + 1, y), view.at(x, y)) + delta(view.at(x, y + 1), view.at(x, y))));
+  assert(pixels.near.length >= 100 && pixels.far.length >= 100, `beyond the edge: ${pixels.near.length} near, ${pixels.far.length} far`);
+  const innerRatio = detail(blurred, pixels.near) / detail(sharp, pixels.near), outerRatio = detail(blurred, pixels.far) / detail(sharp, pixels.far);
+  const unchanged = mean(pixels.inside.map(([x, y]) => delta(blurred.at(x, y), sharp.at(x, y))));
+  assert(outerRatio < 0.7 && outerRatio < innerRatio && unchanged < 1.5,
+    `edge blur: detail kept ${innerRatio.toFixed(2)} near the edge, ${outerRatio.toFixed(2)} farther out; inside changed by ${unchanged.toFixed(2)}`);
+  console.log(`  # ${beyond.length} columns beyond the edge; inside off by ${placed.toFixed(1)}; beyond vs mirrored ${fromMirror.toFixed(1)}, ` +
+    `clamped ${fromClamp.toFixed(1)}, wrapped ${fromWrap.toFixed(1)}; blur keeps ${innerRatio.toFixed(2)} -> ${outerRatio.toFixed(2)} of the detail`);
+  await mount(fixture);
 });
 
 await test("turning during playback starts at once, without holding playback for depth", async () => {
@@ -157,7 +290,7 @@ await test("turning during playback starts at once, without holding playback for
     const drawn = await page.evaluate(() => getComputedStyle(player.shadowRoot.querySelector("canvas")).display);
     console.log(`  # turn ${i}: ${drawn}, square at ${x}, ${run} columns`);
     assert(drawn === "block", `turn ${i} did not show the 3D view`);
-    if (x > 2) assert(run >= 74, `square split right after turning (turn ${i}): ${run} columns at ${x}`);
+    if (x > 2) assert(await whole(run, x), `square split right after turning (turn ${i}): ${run} columns at ${x}`);
     await page.evaluate(() => { player.tiltTarget = [0, 0]; });
     await page.waitForTimeout(700);
   }
@@ -173,7 +306,7 @@ await test("playing, depth follows every presented frame", async () => {
     const [x, run] = square(image, ...band);
     console.log(`  # playing sample ${i}: square at ${x}, ${run} columns`);
     // At the left edge the square is cut by the picture's border (it wraps there), not by depth out of step.
-    if (x > 2) assert(run >= 74, `square split while playing (sample ${i}): ${run} columns at ${x}`);
+    if (x > 2) assert(await whole(run, x), `square split while playing (sample ${i}): ${run} columns at ${x}`);
   }
   const [presented, holds] = await page.evaluate(() => { const counted = holds; player.video.pause(); return [presented, counted]; });
   assert(presented > 20, `video frames presented while its picture is hidden: ${presented}`);
@@ -287,7 +420,7 @@ await test("holds playback until the depth video arrives, then plays in 3D", asy
   state = await page.evaluate(() => ({ held: player.waitingForDepth, attribute: player.hasAttribute("waiting"), paused: player.video.paused, time: player.video.currentTime }));
   assert(!state.held && !state.attribute && !state.paused && state.time > 0.3, `once it arrived: ${JSON.stringify(state)}`);
   const [x, run] = square(await capture(), ...band);
-  assert(run >= 74, `square split after the held start: ${run} columns at ${x}`);
+  assert(await whole(run, x), `square split after the held start: ${run} columns at ${x}`);
   await page.evaluate(() => player.video.pause());
 });
 
@@ -300,12 +433,13 @@ await test("buffering: a slowly loading video keeps its depth in step", async ()
     await page.waitForTimeout(150);
     const [x, run] = square(await capture(), ...band);
     // At the left edge the square is cut by the picture's border (it wraps there), not by depth out of step.
-    if (x > 2) assert(run >= 74, `square split while buffering (sample ${samples}): ${run} columns at ${x}`);
+    if (x > 2) assert(await whole(run, x), `square split while buffering (sample ${samples}): ${run} columns at ${x}`);
     ++samples;
   }
   const state = await page.evaluate(() => ({ stalls, time: player.video.currentTime, ended: player.video.ended }));
   console.log(`  # ${samples} samples, ${state.stalls} stalls, reached ${state.time.toFixed(2)} s`);
-  assert(state.stalls >= 1 && samples >= 10, `the throttled video never had to wait for data: ${JSON.stringify(state)}`);
+  // Drawn in software, each screenshot takes long enough that fewer fit in the three seconds.
+  assert(state.stalls >= 1 && samples >= (software ? 4 : 10), `the throttled video never had to wait for data, or too few samples: ${samples}, ${JSON.stringify(state)}`);
   await page.evaluate(() => player.video.pause());
 });
 
@@ -315,16 +449,19 @@ await test("seeking while playing shows the new frame, never the one before the 
   await page.evaluate(() => player.video.play());
   await page.waitForTimeout(300); // About 0.8 s: the square near x 380.
   await page.evaluate(() => new Promise(done => { player.video.addEventListener("seeked", done, { once: true }); player.video.currentTime = 2.2; }));
-  // Drawn in software, each screenshot takes long enough for the square to move on: once the seek's frame has its depth
-  // (playback no longer held for it), play a moment and pause there.
+  // Drawn in software, each screenshot takes long enough for the square to move on, and the page's timers run late: once
+  // a frame a little after the seek is presented with its depth (playback no longer held for it), pause there.
   if (software) await page.evaluate(() => new Promise(done => {
-    const check = () => player.hasAttribute("waiting") ? requestAnimationFrame(check) : setTimeout(() => { player.video.pause(); done(); }, 150);
-    check();
+    const video = player.video;
+    const check = (_now, metadata) => {
+      if (!player.hasAttribute("waiting") && metadata.mediaTime >= 2.25) { video.pause(); done(); } else video.requestVideoFrameCallback(check);
+    };
+    video.requestVideoFrameCallback(check);
   }));
   // From 2.2 s the square starts near x 96 and moves 16 pixels a frame: any picture showing it past x 300 is from before the seek.
   for (let i = 0; i < 3; ++i) {
     const [x, run] = square(await capture(), ...band);
-    assert(run >= 74 && x >= 70 && x < 300, `after the seek (sample ${i}): square at ${x}, ${run} columns`);
+    assert(await whole(run, x) && x >= 70 && x < 300, `after the seek (sample ${i}): square at ${x}, ${run} columns`);
   }
   await shown();
   const state = await page.evaluate(() => { player.video.pause(); return { time: player.video.currentTime, canvas: getComputedStyle(player.shadowRoot.querySelector("canvas")).display }; });
@@ -351,7 +488,8 @@ await test("two local files: a recording and its depth video picked from disk pl
     await page.evaluate(() => { player.tiltTarget = [1, 0]; });
     await frames(4);
     const [x, run] = square(await capture(), ...band, Math.max(0, flatX - 40), Math.min(640, flatX + 120));
-    assert(x - flatX <= -6 && x - flatX >= -12 && run >= 74, `local files at ${time}: square ${flatX} -> ${x}, ${run} columns`);
+    const expectedX = await projectedX(flatX, squareDepth, [1, 0]);
+    assert(Math.abs(x - expectedX) <= 2.5 && await whole(run, x), `local files at ${time}: square ${flatX} -> ${x} (${expectedX.toFixed(1)} expected), ${run} columns`);
     console.log(`  # local files ${time}s: square ${flatX} -> ${x}, ${run} columns`);
   }
 });
@@ -361,17 +499,20 @@ await test("profile: 1080p, turned and playing", async () => {
   const result = await page.evaluate(async () => {
     const canvas = player.shadowRoot.querySelector("canvas");
     player.tiltTarget = [0.7, 0.4];
-    let holds = 0;
-    player.video.addEventListener("pause", () => holds++);
     await player.video.play();
+    // Counted once playing in 3D: the start waits for the depth video's first frame by design (tested above).
+    await new Promise(done => { const check = () => !player.video.paused && !player.hasAttribute("waiting") && player.video.currentTime > 0 ? done() : requestAnimationFrame(check); check(); });
+    const holds = [];
+    player.video.addEventListener("pause", () => holds.push(+player.video.currentTime.toFixed(3)));
     const times = [];
     let last = performance.now();
     await new Promise(done => { const step = now => { times.push(now - last); last = now; times.length < 180 ? requestAnimationFrame(step) : done(); }; requestAnimationFrame(step); });
-    const held = holds;
+    const held = holds.slice();
+    const longest = Math.max(...times), longestAt = times.indexOf(longest);
     player.video.pause();
     const gl = canvas.getContext("webgl");
     const info = gl.getExtension("WEBGL_debug_renderer_info");
-    // GPU time: the view alone, then with the per-frame depth refinement, each finished before timing the next.
+    // GPU time: the view alone, then with the per-frame depth analysis, each finished before timing the next.
     const renderer = player.renderer;
     const settings = player.settings;
     const pixel = new Uint8Array(4);
@@ -379,7 +520,7 @@ await test("profile: 1080p, turned and playing", async () => {
       const start = performance.now();
       for (let i = 0; i < 30; ++i) {
         if (refine) renderer.refinedCurrent = false;
-        renderer.draw(settings, [-0.02, 0.01], 12, [0, 0, 1920, 1080], [0, 0, 0]);
+        renderer.draw(settings, [0.7, 0.4], [0, 0, canvas.width, canvas.height], [0, 0, 0]);
         gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
       }
       return (performance.now() - start) / 30;
@@ -387,11 +528,11 @@ await test("profile: 1080p, turned and playing", async () => {
     time(true);
     const view = time(false), withRefine = time(true);
     times.sort((a, b) => a - b);
-    return { holds: held, gpu: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown", frameMedian: times[90], frame95: times[171], stats: player.renderStats, view, refine: withRefine - view };
+    return { holds: held, longest: [+longest.toFixed(1), longestAt], drawn: player.renderStats.frames, gpu: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unknown", frameMedian: times[90], frame95: times[171], stats: player.renderStats, view, refine: withRefine - view };
   });
   console.log(`  # ${JSON.stringify(result)}`);
   if (!software) assert(result.frameMedian < 34, `frames took ${result.frameMedian} ms`);
-  if (!software) assert(result.holds === 0, `1080p playback was held for depth ${result.holds} times`);
+  if (!software) assert(result.holds.length === 0, `1080p playback was held for depth ${result.holds.length} times, at ${result.holds.join(", ")} s`);
 });
 
 await test("WebGL drawn in software: a plain video with the reason in the console, unless software-3d", async () => {

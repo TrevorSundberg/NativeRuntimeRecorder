@@ -24,7 +24,7 @@ input.onchange = () => {
 };
 ```
 
-Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.1.5/native-runtime-recorder-depth-video-2.1.5.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
+Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.2.0/native-runtime-recorder-depth-video-2.2.0.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
 
 ## Behaviour
 
@@ -40,14 +40,16 @@ Attributes, or `element.configure({...})`. The same names, defaults and math as 
 
 | Attribute | Default | |
 | --- | --- | --- |
-| `max-angle` | 4 | Degrees the view turns at full tilt. |
+| `max-angle` | 10 | Degrees the picture turns at full tilt, around the point at the focus depth. |
+| `field-of-view` | 40 | Vertical field of view, in degrees: wider turns with stronger perspective. |
 | `depth-scale` | 0.5 | Thickness of the scene, in frame heights, between the nearest and farthest depth. 0 is flat. |
-| `focus` | 0.5 | The depth that stays still: 0 far, 1 near. |
+| `focus` | 0.5 | The depth that stays in place: 0 far, 1 near. |
 | `smoothing` | 0.12 | Seconds to settle on the pointer. |
 | `edge-blur` | 2 | Blur beyond the frame's edge, per distance outside it. |
 | `filter-radius` | 1 | Spacing, in depth pixels, of the color-guided filter that cleans up depth compression. |
 | `color-weight` | 50 | How strongly color edges keep depth from blending across them. |
-| `max-steps` | 24 | Most depth steps searched per pixel. |
+| `edge-threshold` | 0.05 | Depth difference (0-1) within a few pixels, along a color edge, that separates a nearer surface from the one behind it: the nearer keeps a sharp edge and turning uncovers what is behind. Smaller steps and continuous slopes stretch smoothly. |
+| `max-steps` | | Ignored (the view is a mesh now); kept so older markup still parses. |
 | `tilt-range` | 20 | Degrees of device rotation for full tilt. |
 
 Events: `depthchange` (the depth video loaded or went away; see `hasDepth`) and `depth3dchange` (`depth3D`). `waitingForDepth` is true while playback is held for depth.
@@ -57,7 +59,7 @@ Events: `depthchange` (the depth video loaded or went away; see `hasDepth`) and 
 ```sh
 npm install
 npm run build   # dist/depth-video.js, .min.js and types
-npm test        # Chrome through playwright-core (CHROME=path to choose a browser); test/make-fixtures.sh remakes the test videos with ffmpeg
+npm test        # Chrome through playwright-core (CHROME=path to choose a browser, ONLY=text for the tests whose names contain it); test/make-fixtures.sh remakes the test videos with ffmpeg
 ```
 
-Tested in Chrome on Windows with a GPU, and in Playwright's Chromium on Linux (Ubuntu 24.04, where WebGL is drawn in software: the tests then opt in with `software-3d` and leave out frame times and smooth playback). `BROWSER=webkit npm test` runs Playwright's WebKit (`npx playwright-core install webkit`). Its Linux build passes 11 of the 16, phone tilt included; it plays video through GStreamer, unlike Safari, and draws WebGL in software while reporting "Apple GPU". Of the other five, two need frame-exact seeking (a seek landing exactly on a frame's time shows the frame before it, while `requestVideoFrameCallback` reports the time asked for), two need a GPU's speed, and in one its download never runs dry.
+Tested in Chrome on Windows with a GPU, and in Playwright's Chromium on Linux (Ubuntu 24.04, where WebGL is drawn in software: the tests then opt in with `software-3d` and leave out frame times and smooth playback). `BROWSER=webkit npm test` runs Playwright's WebKit (`npx playwright-core install webkit`). Its Linux build passes 13 of the 18, phone tilt included; it plays video through GStreamer, unlike Safari, and draws WebGL in software while reporting "Apple GPU". Of the other five, two need frame-exact seeking (a seek landing exactly on a frame's time shows the frame before it, while `requestVideoFrameCallback` reports the time asked for), two need a GPU's speed, and in one its download never runs dry.

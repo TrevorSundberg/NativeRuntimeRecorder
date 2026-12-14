@@ -1,6 +1,6 @@
 import { DepthTrack } from "./depth-track.js";
 import { DepthRenderer } from "./renderer.js";
-import { attributes, defaults, offset, steps, type DepthViewSettings } from "./settings.js";
+import { attributes, defaults, motion, type DepthViewSettings } from "./settings.js";
 import { TiltInput } from "./tilt.js";
 
 const style = `
@@ -32,8 +32,8 @@ type Rect = { left: number; top: number; width: number; height: number };
  * depth-src="auto" looks for Name.depth.webm beside Name.webm. Without a depth video (or WebCodecs), it is a plain video.
  * A 3D button, on by default, appears only when there is depth. Straight on, the picture is the video itself, untouched;
  * while turned, a WebGL canvas behind the video draws the view and the video's own picture is moved out of sight, so its
- * controls stay. Settings are attributes (max-angle, depth-scale, focus, smoothing, edge-blur, filter-radius,
- * color-weight, max-steps, tilt-range) or the settings property; see DepthViewSettings.
+ * controls stay. Settings are attributes (max-angle, field-of-view, depth-scale, focus, smoothing, edge-blur, filter-radius,
+ * color-weight, edge-threshold, tilt-range) or the settings property; see DepthViewSettings.
  */
 export class DepthVideoElement extends HTMLElement {
   static get observedAttributes(): string[] {
@@ -49,6 +49,7 @@ export class DepthVideoElement extends HTMLElement {
   private videoElement: HTMLVideoElement | null = null;
   private track: DepthTrack | null = null;
   private renderer: DepthRenderer | null = null;
+  private listening = false;
   private loading: AbortController | null = null;
   private loadedFrom = "";
   private enabled = true;
@@ -60,6 +61,8 @@ export class DepthVideoElement extends HTMLElement {
   private lastTick = 0;
 
   private uploadedTime = -1;
+  // The video's currentTime when its picture was last uploaded outside the presented-frame callback.
+  private uploadedAt = -1;
   private colorReady = false;
   private depthIndex = -1;
   private active = false;
@@ -94,7 +97,10 @@ export class DepthVideoElement extends HTMLElement {
     this.toggle.setAttribute("aria-pressed", String(value));
     if (!value) this.release();
     else if (this.depthPending) this.hold();
-    else if (this.videoElement) this.requestVideoFrames(this.videoElement);
+    else {
+      if (this.track) this.prepare();
+      if (this.videoElement) this.requestVideoFrames(this.videoElement);
+    }
     this.dispatchEvent(new Event("depth3dchange"));
     this.wake();
   }
@@ -198,7 +204,7 @@ export class DepthVideoElement extends HTMLElement {
     if (this.hasAttribute("muted")) video.muted = true;
   }
 
-  private readonly videoChanged = () => { this.uploadedTime = -1; this.colorReady = false; this.loadDepth(); this.layout(); this.wake(); };
+  private readonly videoChanged = () => { this.uploadedTime = this.uploadedAt = -1; this.colorReady = false; this.loadDepth(); this.layout(); this.wake(); };
   private readonly wakeForFrame = () => this.wake();
   // Playing before the depth video arrived: wait for it, so the 3D view never starts late or out of step.
   private readonly played = () => {
@@ -238,6 +244,7 @@ export class DepthVideoElement extends HTMLElement {
       this.track = track;
       track.onframe = () => this.wake();
       this.depthIndex = -1;
+      if (this.enabled) this.prepare();
       if (this.videoElement) this.requestVideoFrames(this.videoElement);
       this.updateToggle();
       this.dispatchEvent(new Event("depthchange"));
@@ -324,33 +331,44 @@ export class DepthVideoElement extends HTMLElement {
     }
     const settled = this.tilt[0] === target[0] && this.tilt[1] === target[1];
     const picture = this.picture();
-    let turned = false, shift: [number, number] = [0, 0];
-    if (available && picture) {
-      shift = offset(this.settings, this.tilt[0], this.tilt[1], video!.videoWidth / video!.videoHeight);
-      // Less than a quarter of a displayed pixel: straight on.
-      turned = Math.max(Math.abs(shift[0]) * picture.width, Math.abs(shift[1]) * picture.height) * Math.abs(1 - this.settings.focus) >= 0.25;
-    }
-    if (turned) this.show(this.draw(video!, track!, picture!, shift));
+    // Nothing moving by a quarter of a displayed pixel: straight on, the video itself.
+    const turned = available && !!picture && motion(this.settings, this.tilt[0], this.tilt[1], video!.videoWidth / video!.videoHeight) * picture.height >= 0.25;
+    if (turned) this.show(this.draw(video!, track!, picture!));
     else this.show(false);
     // Keep running while turning, and while turned during playback (new frames).
     if (!settled || (this.active && !video!.paused) || (turned && !this.active)) this.wake();
   };
 
-  private draw(video: HTMLVideoElement, track: DepthTrack, picture: Rect, shift: [number, number]): boolean {
+  // The WebGL view, created when the depth video arrives so its shaders compile in the background before the first turn
+  // (where the browser can). Null, after unloading, when WebGL fails.
+  private prepare(): DepthRenderer | null {
     if (!this.renderer) {
       try { this.renderer = new DepthRenderer(this.canvas); }
-      catch (error) { console.info("<depth-video>: playing without 3D:", error); this.unload(); return false; }
-      this.canvas.addEventListener("webglcontextlost", event => event.preventDefault());
-      this.canvas.addEventListener("webglcontextrestored", () => { this.renderer = null; this.colorReady = false; this.depthIndex = -1; this.wake(); });
+      catch (error) { console.info("<depth-video>: playing without 3D:", error); this.unload(); return null; }
+      if (!this.listening) {
+        this.listening = true;
+        this.canvas.addEventListener("webglcontextlost", event => event.preventDefault());
+        this.canvas.addEventListener("webglcontextrestored", () => { this.renderer = null; this.colorReady = false; this.depthIndex = -1; this.prepare(); this.wake(); });
+      }
     }
-    const renderer = this.renderer;
+    return this.renderer;
+  }
+
+  private draw(video: HTMLVideoElement, track: DepthTrack, picture: Rect): boolean {
+    const renderer = this.prepare();
+    if (!renderer) return false;
+    // Until its shaders are compiled the picture itself shows, and playback goes on: it is not waiting for depth.
+    let ready: boolean;
+    try { ready = renderer.ready; }
+    catch (error) { console.info("<depth-video>: playing without 3D:", error); this.unload(); return false; }
+    if (!ready) { this.wake(); return false; }
     this.requestVideoFrames(video);
     // The color frame normally arrives with its exact media time from the presented-frame callback. Until then (and in
     // browsers without one), the current frame at the current time.
-    if (!this.colorReady || (!this.videoFrameHandle && video.currentTime !== this.uploadedTime)) {
+    if (!this.colorReady || (!this.videoFrameHandle && video.currentTime !== this.uploadedAt)) {
       if (video.readyState < 2) return this.active;
-      renderer.setColor(video, video.videoWidth, video.videoHeight);
-      this.uploadedTime = video.currentTime; this.colorReady = true;
+      this.uploadColor(renderer, video, video.currentTime);
+      this.uploadedAt = video.currentTime;
     }
     // Drawn only with the matching depth frame. Until it is decoded playback is held; a frame behind, the last view stays,
     // and further (after a seek) the video shows its own picture.
@@ -377,7 +395,7 @@ export class DepthVideoElement extends HTMLElement {
     const left = (picture.left - (box.left - host.left)) * ratio, top = (picture.top - (box.top - host.top)) * ratio;
     const rect: [number, number, number, number] = [Math.round(left), Math.round(height - top - picture.height * ratio), Math.round(picture.width * ratio), Math.round(picture.height * ratio)];
     const started = performance.now();
-    renderer.draw(this.settings, shift, steps(this.settings, shift[0], shift[1], video.videoWidth, video.videoHeight), rect, this.background);
+    renderer.draw(this.settings, [this.tilt[0], this.tilt[1]], rect, this.background);
     this.stats.frames++; this.stats.drawMs += performance.now() - started;
     return true;
   }
@@ -410,13 +428,28 @@ export class DepthVideoElement extends HTMLElement {
       if (video !== this.videoElement || !track || !this.enabled) return;
       track.request(track.indexAt(metadata.mediaTime));
       if (this.active && this.renderer && !this.renderer.contextLost) {
-        this.renderer.setColor(video, video.videoWidth, video.videoHeight);
-        this.uploadedTime = metadata.mediaTime; this.colorReady = true;
+        this.uploadColor(this.renderer, video, metadata.mediaTime);
         this.wake();
       }
       this.videoFrameHandle = video.requestVideoFrameCallback(next);
     };
     this.videoFrameHandle = video.requestVideoFrameCallback(next);
+  }
+
+  // Uploads the video's current picture and the media time it shows. A snapshot of the frame (VideoFrame) carries its own
+  // time, so the picture is paired with its own depth even when the video presented a later frame after that time was
+  // reported (a busy page); without one, the time given.
+  private uploadColor(renderer: DepthRenderer, video: HTMLVideoElement, time: number): void {
+    let frame: VideoFrame | undefined;
+    try { frame = typeof VideoFrame === "function" ? new VideoFrame(video) : undefined; } catch { frame = undefined; }
+    try {
+      if (frame) { renderer.setColor(frame, video.videoWidth, video.videoHeight); time = frame.timestamp / 1e6; }
+      else renderer.setColor(video, video.videoWidth, video.videoHeight);
+    } catch {
+      // WebGL that cannot take a VideoFrame: the video itself.
+      renderer.setColor(video, video.videoWidth, video.videoHeight);
+    } finally { frame?.close(); }
+    this.uploadedTime = time; this.colorReady = true;
   }
 
   // Shows the 3D canvas in place of the video's picture, or the video's own picture.

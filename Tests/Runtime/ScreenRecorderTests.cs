@@ -406,48 +406,41 @@ namespace NativeRuntimeRecorder.Tests
         {
             const int width = 1920, height = 1080, repeats = 60;
             var settings = new DepthViewSettings();
-            var material = new Material(Resources.Load<Shader>("NativeRuntimeRecorderDepthView"));
             var color = new RenderTexture(width, height, 0);
-            var refined = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
             var output = new RenderTexture(width, height, 0);
             var depth = new Texture2D(width / 2, height / 2, TextureFormat.R8, false, true);
-            var commands = new UnityEngine.Rendering.CommandBuffer();
+            var view = new DepthView(width, height);
             var active = RenderTexture.active;
             try
             {
+                Assert.That(view.Supported, Is.True, "This GPU draws the 3D view.");
+                // Slopes broken by edges every few dozen pixels: the analysis finds plenty of both.
                 var levels = new byte[depth.width * depth.height];
                 for (var i = 0; i < levels.Length; ++i) levels[i] = (byte)(32 + (i % depth.width * 7 + i / depth.width * 3) % 200);
                 depth.SetPixelData(levels, 0); depth.Apply();
                 Graphics.Blit(Texture2D.grayTexture, color);
-                var offset = settings.Offset(new Vector2(1, .5f), (float)width / height);
-                material.SetTexture("_Depth", depth);
-                material.SetFloat("_FilterRadius", settings.FilterRadius); material.SetFloat("_ColorWeight", settings.ColorWeight);
-                material.SetFloat("_Focus", settings.Focus); material.SetTexture("_Refined", refined); material.SetVector("_Offset", offset);
-                material.SetFloat("_Steps", settings.Steps(offset, width, height)); material.SetFloat("_EdgeBlur", settings.EdgeBlur);
-                material.SetFloat("_Aspect", (float)width / height);
-                double Milliseconds(System.Action<UnityEngine.Rendering.CommandBuffer> pass)
+                var tilt = new Vector2(1, .5f);
+                double Milliseconds(System.Action draw)
                 {
                     for (var round = 0; round < 2; ++round) // The first round warms up.
                     {
-                        commands.Clear();
-                        for (var i = 0; i < repeats; ++i) pass(commands);
                         var watch = System.Diagnostics.Stopwatch.StartNew();
-                        Graphics.ExecuteCommandBuffer(commands);
+                        for (var i = 0; i < repeats; ++i) draw();
                         UnityEngine.Rendering.AsyncGPUReadback.Request(output, 0, 0, 1, 0, 1, 0, 1).WaitForCompletion();
                         if (round == 1) return watch.Elapsed.TotalMilliseconds / repeats;
                     }
                     return 0;
                 }
-                var copy = Milliseconds(c => c.Blit(color, output));
-                var refine = Milliseconds(c => c.Blit(color, refined, material, 0));
-                var view = Milliseconds(c => c.Blit(color, output, material, 1));
-                var report = $"1080p, {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}): copy {copy:F3} ms, refine {refine:F3} ms (once per video frame), " +
-                    $"view {view:F3} ms with {settings.Steps(offset, width, height)} steps (each frame the view turns)";
+                var copy = Milliseconds(() => Graphics.Blit(color, output));
+                var frame = Milliseconds(() => { view.Invalidate(); view.Draw(settings, tilt, color, depth, 0, output); });
+                var turn = Milliseconds(() => view.Draw(settings, tilt, color, depth, 0, output));
+                var report = $"1080p, {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}): copy {copy:F3} ms, " +
+                    $"new video frame (analysis and draw) {frame:F3} ms, each displayed frame while turning {turn:F3} ms";
                 Debug.Log("[DepthViewCost] " + report);
                 TestContext.WriteLine(report);
-                Assert.That(view + refine, Is.LessThan(16), "The 3D view fits in a 60 Hz frame.");
+                Assert.That(frame, Is.LessThan(16), "The 3D view fits in a 60 Hz frame.");
             }
-            finally { RenderTexture.active = active; commands.Release(); Object.DestroyImmediate(material); color.Release(); refined.Release(); output.Release(); Object.DestroyImmediate(depth); }
+            finally { RenderTexture.active = active; view.Dispose(); color.Release(); output.Release(); Object.DestroyImmediate(depth); }
         }
 
         static Color32[] Pixels(Texture texture)
@@ -529,9 +522,43 @@ namespace NativeRuntimeRecorder.Tests
             yield return null; yield return null;
             Assert.That(player.Tilt, Is.EqualTo(new Vector2(1, 0)));
             var turned = Pixels(player.Texture);
-            var changed = Differences(turned, flat);
-            Assert.That(changed, Is.GreaterThan(straight.Length / 500), "Turning moves the wall against the background.");
-            Assert.That(changed, Is.LessThan(straight.Length / 4), "Only around the wall's edges.");
+            Assert.That(Differences(turned, flat), Is.GreaterThan(straight.Length / 500), "Turning moves the picture.");
+            // The wall, across the middle row: turned, it is where the camera (as the shader's) puts its recorded depth. A pixel is
+            // the wall's within a third of the way from its color (the middle of the picture) to the background's (the row's
+            // start): HDRP glows around the bright wall, at the background's depth, and that glow is not the wall.
+            int width = player.Texture.width, height = player.Texture.height, row = height / 2 * width;
+            Color32 wallColor = flat[row + width / 2], backgroundColor = flat[row + 2];
+            static int Distance(Color32 a, Color32 b) => (a.r - b.r) * (a.r - b.r) + (a.g - b.g) * (a.g - b.g) + (a.b - b.b) * (a.b - b.b);
+            (float left, float right) Wall(Color32[] pixels)
+            {
+                float left = float.NaN, right = float.NaN;
+                for (var x = 0; x < width; ++x)
+                {
+                    var pixel = pixels[row + x];
+                    if (Distance(pixel, wallColor) * 9 < Distance(wallColor, backgroundColor)) { if (float.IsNaN(left)) left = (x + .5f) / width; right = (x + .5f) / width; }
+                }
+                return (left, right);
+            }
+            string Around(Color32[] pixels, float u)
+            {
+                var text = new System.Text.StringBuilder();
+                for (int x = Mathf.Max(0, (int)(u * width) - 6), end = Mathf.Min(width, (int)(u * width) + 7); x < end; ++x)
+                    text.Append(x).Append(':').Append(pixels[row + x].r).Append(',').Append(pixels[row + x].g).Append(',').Append(pixels[row + x].b).Append(' ');
+                return text.ToString();
+            }
+            var flatWall = Wall(flat);
+            var turnedWall = Wall(turned);
+            var plane = (Texture2D)typeof(RecordingPlayer).GetField("depthPlane", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(player);
+            var luma = plane.GetPixelData<byte>(0)[plane.height / 2 * plane.width + (int)((flatWall.left + flatWall.right) / 2 * plane.width)];
+            var wallDepth = Mathf.Clamp01((luma - DepthVideo.FarLuma) / (float)(DepthVideo.NearLuma - DepthVideo.FarLuma));
+            var view = new DepthViewSettings.Camera(player.DepthView, player.Tilt, (float)width / height);
+            float Predicted(float u) => view.Project(new Vector2(u, .5f), wallDepth).x;
+            Assert.That(wallDepth, Is.GreaterThan(player.DepthView.Focus), "The wall is nearer than the focus.");
+            Assert.That(turnedWall.left, Is.EqualTo(Predicted(flatWall.left)).Within(3f / width),
+                $"The wall's left edge turns with the camera. Flat: {Around(flat, flatWall.left)}; turned: {Around(turned, turnedWall.left)}");
+            Assert.That(turnedWall.right, Is.EqualTo(Predicted(flatWall.right)).Within(3f / width),
+                $"The wall's right edge turns with the camera. Flat: {Around(flat, flatWall.right)}; turned: {Around(turned, turnedWall.right)}");
+            Assert.That(turnedWall.left, Is.LessThan(flatWall.left - 2f / width), "Nearer than the focus, the wall moves against the viewer.");
             int Dark(Color32[] pixels) { var dark = 0; foreach (var pixel in pixels) if (pixel.r + pixel.g + pixel.b < 10) ++dark; return dark; }
             Assert.That(Dark(turned), Is.LessThanOrEqualTo(Dark(flat) + straight.Length / 200), "Turning never reveals an empty edge.");
 
