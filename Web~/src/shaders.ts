@@ -23,11 +23,13 @@ precision mediump float;
 /**
  * Once per video frame: the depth video is smaller and lossy, so each depth sample is rebuilt at color resolution as a joint
  * bilateral filter of its neighbours, weighted by how close their color is to the pixel's: compression noise smooths out.
- * Where the neighbours span an edge (more than the edge threshold), the pixel takes the side, nearer or farther, whose
- * colors are like its own, so depth edges land exactly on color edges. A pixel mixing both (an antialiased edge) goes with
- * the nearer side, which then keeps its soft edge instead of leaving an outline behind when turned. Where none was recorded
- * (the sky) the depth is u_none: the farthest the frame records, or the focus when it records none at all (blanked), so
- * that it turns in place as a flat picture. Output: depth (0 far, 1 near) = R + B / 255.
+ * Where the neighbours span an edge (a step of more than the edge threshold between two of them: a steep but continuous
+ * surface, a floor toward the horizon, changes in smaller steps and stays smooth), the pixel takes the side, nearer or
+ * farther, whose colors are like its own, so depth edges land exactly on color edges. A pixel mixing both (an antialiased
+ * edge) goes with the nearer side once it holds a tenth of its color, which then keeps its soft edge instead of leaving an
+ * outline behind when turned. Where none was recorded (the sky) the depth is u_none: the farthest the frame records, or
+ * the focus when it records none at all (blanked), so that it turns in place as a flat picture. Output: depth (0 far,
+ * 1 near) = R + B / 255.
  */
 export const refine = precision + `
 uniform sampler2D u_color, u_depth;
@@ -42,32 +44,43 @@ float depthAt(vec2 tap) {
 }
 void main() {
   vec3 center = texture2D(u_color, v_uv).rgb;
+  float depths[9];
   float low = 1.0, high = 0.0;
-  for (int y = -1; y <= 1; ++y)
-  for (int x = -1; x <= 1; ++x) {
-    float depth = depthAt(tapAt(x, y));
+  for (int y = 0; y < 3; ++y)
+  for (int x = 0; x < 3; ++x) {
+    float depth = depthAt(tapAt(x - 1, y - 1));
+    depths[y * 3 + x] = depth;
     low = min(low, depth); high = max(high, depth);
   }
+  float jump = 0.0;
+  for (int j = 0; j < 3; ++j)
+  for (int i = 0; i < 2; ++i) {
+    jump = max(jump, abs(depths[j * 3 + i] - depths[j * 3 + i + 1]));
+    jump = max(jump, abs(depths[i * 3 + j] - depths[i * 3 + j + 3]));
+  }
   float split = (low + high) * 0.5;
-  bool edge = high - low > u_threshold;
+  bool edge = jump > u_threshold;
   // Per side: colors weighted by distance (rgb, and the weight in a); depth weighted by distance and color (x, y) and by
   // distance alone (z).
   vec4 nearColor = vec4(0.0), farColor = vec4(0.0);
   vec3 nearDepth = vec3(0.0), farDepth = vec3(0.0);
-  for (int y = -1; y <= 1; ++y)
-  for (int x = -1; x <= 1; ++x) {
-    vec2 tap = tapAt(x, y);
-    float depth = depthAt(tap);
+  for (int y = 0; y < 3; ++y)
+  for (int x = 0; x < 3; ++x) {
+    vec2 tap = tapAt(x - 1, y - 1);
+    float depth = depths[y * 3 + x];
     vec3 color = texture2D(u_color, tap).rgb, difference = color - center;
-    float spatial = (x == 0 ? 1.0 : 0.6) * (y == 0 ? 1.0 : 0.6), w = spatial * exp(-dot(difference, difference) * u_colorWeight);
+    float spatial = (x == 1 ? 1.0 : 0.6) * (y == 1 ? 1.0 : 0.6), w = spatial * exp(-dot(difference, difference) * u_colorWeight);
     if (!edge || depth >= split) { nearColor += vec4(color * spatial, spatial); nearDepth += vec3(w * depth, w, spatial * depth); }
     else { farColor += vec4(color * spatial, spatial); farDepth += vec3(w * depth, w, spatial * depth); }
   }
   bool near = true, contrast = false;
   if (edge) {
-    vec3 nearMean = nearColor.rgb / nearColor.a, farMean = farColor.rgb / farColor.a, toNear = center - nearMean, toFar = center - farMean;
-    near = dot(toNear, toNear) <= 4.0 * dot(toFar, toFar);
-    contrast = dot(nearMean - farMean, nearMean - farMean) > 0.01;
+    vec3 nearMean = nearColor.rgb / nearColor.a, farMean = farColor.rgb / farColor.a, across = nearMean - farMean;
+    vec3 toNear = center - nearMean, toFar = center - farMean;
+    contrast = dot(across, across) > 0.01;
+    // Across a color edge, how far the pixel's color is from the farther side's toward the nearer's: the part of it the
+    // nearer surface covers. From a tenth, it goes with the nearer surface.
+    near = contrast ? dot(toFar, across) >= 0.1 * dot(across, across) : dot(toNear, toNear) <= 4.0 * dot(toFar, toFar);
   }
   vec3 side = near ? nearDepth : farDepth;
   float depth = side.y > 1e-4 ? side.x / side.y : side.z / (near ? nearColor.a : farColor.a);
@@ -97,9 +110,9 @@ vec2 cellTap(vec2 start, vec2 size, int x, int y) {
 
 /**
  * Once per video frame, for each cell of a few pixels: the nearest and farthest depth in it (R, G), and whether it holds an
- * edge between a nearer surface and one behind it (B): its depth spans more than the edge threshold, mostly in one jump
- * between neighbouring samples. A steep but continuous surface (a floor toward the horizon) changes in many small steps
- * instead, and stays whole.
+ * edge between a nearer surface and one behind it (B): its depth jumps between neighbouring samples by more than the edge
+ * threshold, and by most of its span. A steep but continuous surface (a floor toward the horizon) changes in many small
+ * steps instead, and stays whole, noise and all.
  */
 export const cells = precision + depthOf + cellTaps + `
 uniform sampler2D u_refined;
@@ -122,7 +135,7 @@ void main() {
     jump = max(jump, abs(depths[y * 6 + x] - depths[y * 6 + x + 1]));
     jump = max(jump, abs(depths[x * 6 + y] - depths[x * 6 + y + 6]));
   }
-  float edge = high - low > u_threshold && jump > 0.5 * (high - low) ? 1.0 : 0.0;
+  float edge = jump > max(u_threshold, 0.5 * (high - low)) ? 1.0 : 0.0;
   gl_FragColor = vec4(low, high, edge, 1.0);
 }`;
 
@@ -165,7 +178,7 @@ void main() {
   vec2 index = floor(v_uv * u_grid);
   vec4 cell = texture2D(u_cells, (index + 0.5) / u_grid);
   float split = (cell.r + cell.g) * 0.5;
-  // In a cell on an edge, behind its nearer surface is at least its farther one.
+  // In a cell on an edge, behind its nearer surface is its farther one.
   vec4 own = vec4(texture2D(u_cellColors, (index + 0.5) / u_grid).rgb, split);
   if (cell.b > 0.5) {
     vec2 start = index * u_cellSize, size = min(start + u_cellSize, 1.0) - start;
@@ -177,9 +190,10 @@ void main() {
       float depth = depthOf(texture2D(u_refined, tap));
       if (depth < split) { farther += vec4(texture2D(u_color, tap).rgb, 1.0); depthSum += depth; }
     }
-    own = vec4(farther.rgb / farther.a, depthSum / farther.a);
+    gl_FragColor = vec4(farther.rgb / farther.a, depthSum / farther.a);
+    return;
   }
-  // Around it, the nearest cells clearly farther still: what this cell may hide.
+  // Around it, the nearest cells clearly farther: what this cell may hide.
   vec4 sum = vec4(0.0);
   float depthSum = 0.0;
   // Rings from the next cell out, doubling, weighted steeply by distance: the nearest farther surface decides.
@@ -223,18 +237,27 @@ vec4 project(vec2 uv, float depth, float bias) {
  * Each displayed frame, first: what is behind, as a coarse mesh reaching beyond the frame. Inside, a pixel that is itself
  * behind (the farther side of an edge, or where nothing nearer is) shows its own color, so straight on the frame is exactly
  * the video; what is hidden shows the filled-in color. Beyond the frame the picture mirrors back inside, blurred with the
- * distance outside, so turning never reveals an empty edge.
+ * distance outside, its depths too, so turning never reveals an empty edge, nor one that follows every edge mirrored there.
  */
 export const backVertex = `
 attribute vec2 a_position;
 uniform sampler2D u_back;
-uniform float u_bias;
+uniform float u_bias, u_depthBlur;
 varying vec2 v_uv;
 vec2 mirror(vec2 uv) { vec2 t = uv + 1.0; return abs(t - 2.0 * floor(t * 0.5) - 1.0); }
+float backDepth(vec2 uv) { return texture2DLod(u_back, mirror(uv), 0.0).a; }
 ` + project + `
 void main() {
   v_uv = a_position;
-  gl_Position = project(a_position, texture2DLod(u_back, mirror(a_position), 0.0).a, u_bias);
+  float depth = backDepth(a_position);
+  vec2 outside = max(max(-a_position, a_position - 1.0), 0.0) * vec2(u_camera.x, 1.0);
+  vec2 r = length(outside) * u_depthBlur * vec2(1.0 / u_camera.x, 1.0);
+  if (r.y > 0.0)
+    depth = (depth + backDepth(a_position + r * vec2(0.5, 0.0)) + backDepth(a_position - r * vec2(0.5, 0.0))
+      + backDepth(a_position + r * vec2(0.0, 0.5)) + backDepth(a_position - r * vec2(0.0, 0.5))
+      + backDepth(a_position + r * vec2(0.7071, 0.7071)) + backDepth(a_position - r * vec2(0.7071, 0.7071))
+      + backDepth(a_position + r * vec2(0.7071, -0.7071)) + backDepth(a_position - r * vec2(0.7071, -0.7071))) / 9.0;
+  gl_Position = project(a_position, depth, u_bias);
 }`;
 
 export const backFragment = precision + depthOf + `
@@ -306,16 +329,15 @@ void main() {
   vec2 index = floor(a_vertex * 0.5), corner = index + (a_vertex - 2.0 * index), uv = min(corner * u_cellSize, 1.0);
   vec4 cell = cellAt(index);
   float depth = depthOf(texture2DLod(u_refined, uv, 0.0));
-  v_split = -1.0;
-  if (cell.b > 0.5) {
-    v_split = (cell.r + cell.g) * 0.5;
-    // A corner not clearly on the nearer surface moves with it instead, at the nearest depth around it: a little too near
-    // only tucks the cell under its own surface, while too far would stretch it out across what is behind. Decided from
-    // the four cells around the corner alone, so that every cell sharing it places it alike and neighbours meet.
-    vec4 a = cellAt(corner - 1.0), b = cellAt(corner - vec2(0.0, 1.0)), c = cellAt(corner - vec2(1.0, 0.0)), d = cellAt(corner);
-    float low = min(min(a.r, b.r), min(c.r, d.r)), high = max(max(a.g, b.g), max(c.g, d.g));
-    if (depth < high - 0.15 * (high - low)) depth = high;
-  }
+  v_split = cell.b > 0.5 ? (cell.r + cell.g) * 0.5 : -1.0;
+  // Beside an edge, a corner not clearly on the nearer surface moves with it instead, to the nearest depth around it: a
+  // little too near only tucks the cell under its own surface, while too far would stretch it out across what is behind.
+  // Decided from the four cells around the corner alone, so that every cell sharing it places it alike: the cells on the
+  // edge, and those beside them on the same nearer surface, which so meet them without a gap. A cell on what is behind
+  // keeps its own depth.
+  vec4 a = cellAt(corner - 1.0), b = cellAt(corner - vec2(0.0, 1.0)), c = cellAt(corner - vec2(1.0, 0.0)), d = cellAt(corner);
+  float low = min(min(a.r, b.r), min(c.r, d.r)), high = max(max(a.g, b.g), max(c.g, d.g)), clearly = high - 0.15 * (high - low);
+  if (max(max(a.b, b.b), max(c.b, d.b)) > 0.5 && (cell.b > 0.5 || cell.g >= clearly) && depth < clearly) depth = high;
   v_uv = uv;
   gl_Position = project(uv, depth, 0.0);
 }`;

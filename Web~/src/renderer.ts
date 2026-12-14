@@ -82,7 +82,7 @@ export class DepthRenderer {
     this.backProgram = this.program(vertex, back, "a_position", ["u_color", "u_refined", "u_cells", "u_cellColors", "u_grid", "u_cellSize", "u_texel", "u_threshold", "u_reach", "u_flip"]);
     const camera = ["u_turn", "u_camera", "u_range"];
     this.backMeshProgram = this.program(backVertex, backFragment, "a_position",
-      [...camera, "u_back", "u_bias", "u_color", "u_refined", "u_cells", "u_grid", "u_threshold", "u_edgeBlur", "u_aspect", "u_layer",
+      [...camera, "u_back", "u_bias", "u_depthBlur", "u_color", "u_refined", "u_cells", "u_grid", "u_threshold", "u_edgeBlur", "u_aspect", "u_layer",
         "u_blur1", "u_blur2", "u_blur3", "u_blurScales", "u_height"]);
     this.frontProgram = this.program(frontVertex, frontFragment, "a_vertex",
       [...camera, "u_refined", "u_cells", "u_grid", "u_cellSize", "u_threshold", "u_color"]);
@@ -278,6 +278,7 @@ export class DepthRenderer {
     gl.uniform2f(p.uniforms.get("u_grid")!, grid[0], grid[1]);
     gl.uniform1f(p.uniforms.get("u_threshold")!, settings.edgeThreshold);
     gl.uniform1f(p.uniforms.get("u_edgeBlur")!, settings.edgeBlur);
+    gl.uniform1f(p.uniforms.get("u_depthBlur")!, settings.edgeBlur);
     gl.uniform1f(p.uniforms.get("u_aspect")!, aspect);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.backIndices);
     // What is hidden; then, over it whatever their depths, the pixels that are themselves behind (see backFragment).

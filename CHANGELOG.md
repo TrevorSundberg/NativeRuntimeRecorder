@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.1
+
+Fixes to the turned 3D view, in `RecordingPlayer` and `<depth-video>` alike, from a DroneFlight recording (a radio's antenna against the sky, a hand over a gridded floor, a horizon):
+
+- A pixel along an edge that mixes the nearer surface's color with what is behind it now turns with the nearer surface from a tenth of its color, where before it took about a third. The softer edge pixels stayed behind when turned, outlining the nearer object (an antenna, a hand) on what it had uncovered; and darkened what was filled in there.
+- An edge is a step of more than the edge threshold between neighbouring depths. A steep but continuous surface, such as a floor near the horizon, changes in smaller steps; before, a noisy depth sample on one could make a cell an edge, and turning tore small holes in the floor that showed the sky.
+- In a cell on an edge, what is uncovered is that cell's own farther surface. Before, it looked further for anything farther still, and on a floor took the floor farther up: the uncovered background then sat at the wrong depth, a sawtooth band beside a turned hand.
+- Where a cell on an edge pulls a corner to the nearer surface, a cell beside it on that same surface moves the corner alike, so the two meet without a gap (seen along the horizon).
+- Beyond the frame, the mirrored picture's depth is blurred as its color is, so the coarse mesh there does not zigzag along the edges mirrored into it.
+
 ## 2.2.0
 
 - **The 3D view turns in perspective**, in `RecordingPlayer` and `<depth-video>` alike: the whole picture turns like a card around the focus depth, where before it only slid nearer points across a fixed frame. It is drawn as a mesh of the picture over a mesh of what is behind it, in place of the per-pixel depth search that left ghost copies of thin objects (antennas, hands) and kinked slopes into steps when turned. Edges between a nearer surface and what is behind it stay crisp and uncover a filled-in background; continuous surfaces, such as a floor running to the horizon, bend smoothly. Beyond the frame the mirrored picture is blurred from a small pyramid instead of nine copies. Straight on the picture is still exactly the video (tested byte for byte, across depth edges).

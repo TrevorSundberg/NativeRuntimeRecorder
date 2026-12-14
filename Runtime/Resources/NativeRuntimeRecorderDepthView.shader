@@ -78,30 +78,39 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
             float4 frag(v2f_img input) : SV_Target {
                 float2 uv = input.uv;
                 float3 center = Color(uv);
+                float depths[9];
                 float low = 1, high = 0;
-                [unroll] for (int y = -1; y <= 1; ++y)
-                [unroll] for (int x = -1; x <= 1; ++x) {
-                    float depth = DepthAt(TapAt(uv, x, y));
+                [unroll] for (int y = 0; y < 3; ++y)
+                [unroll] for (int x = 0; x < 3; ++x) {
+                    float depth = DepthAt(TapAt(uv, x - 1, y - 1));
+                    depths[y * 3 + x] = depth;
                     low = min(low, depth); high = max(high, depth);
                 }
+                float jump = 0;
+                [unroll] for (int k = 0; k < 3; ++k)
+                [unroll] for (int l = 0; l < 2; ++l) {
+                    jump = max(jump, abs(depths[k * 3 + l] - depths[k * 3 + l + 1]));
+                    jump = max(jump, abs(depths[l * 3 + k] - depths[l * 3 + k + 3]));
+                }
                 float split = (low + high) * .5;
-                bool edge = high - low > _Threshold;
+                bool edge = jump > _Threshold;
                 float4 nearColor = 0, farColor = 0;
                 float3 nearDepth = 0, farDepth = 0;
-                [unroll] for (int j = -1; j <= 1; ++j)
-                [unroll] for (int i = -1; i <= 1; ++i) {
-                    float2 tap = TapAt(uv, i, j);
-                    float depth = DepthAt(tap);
+                [unroll] for (int j = 0; j < 3; ++j)
+                [unroll] for (int i = 0; i < 3; ++i) {
+                    float2 tap = TapAt(uv, i - 1, j - 1);
+                    float depth = depths[j * 3 + i];
                     float3 color = Color(tap), difference = color - center;
-                    float spatial = (i == 0 ? 1 : .6) * (j == 0 ? 1 : .6), w = spatial * exp(-dot(difference, difference) * _ColorWeight);
+                    float spatial = (i == 1 ? 1 : .6) * (j == 1 ? 1 : .6), w = spatial * exp(-dot(difference, difference) * _ColorWeight);
                     if (!edge || depth >= split) { nearColor += float4(color * spatial, spatial); nearDepth += float3(w * depth, w, spatial * depth); }
                     else { farColor += float4(color * spatial, spatial); farDepth += float3(w * depth, w, spatial * depth); }
                 }
                 bool near = true, contrast = false;
                 if (edge) {
-                    float3 nearMean = nearColor.rgb / nearColor.a, farMean = farColor.rgb / farColor.a, toNear = center - nearMean, toFar = center - farMean;
-                    near = dot(toNear, toNear) <= 4 * dot(toFar, toFar);
-                    contrast = dot(nearMean - farMean, nearMean - farMean) > .01;
+                    float3 nearMean = nearColor.rgb / nearColor.a, farMean = farColor.rgb / farColor.a, across = nearMean - farMean;
+                    float3 toNear = center - nearMean, toFar = center - farMean;
+                    contrast = dot(across, across) > .01;
+                    near = contrast ? dot(toFar, across) >= .1 * dot(across, across) : dot(toNear, toNear) <= 4 * dot(toFar, toFar);
                 }
                 float3 side = near ? nearDepth : farDepth;
                 float depth = side.y > 1e-4 ? side.x / side.y : side.z / (near ? nearColor.a : farColor.a);
@@ -134,7 +143,7 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
                     jump = max(jump, abs(depths[j * 6 + i] - depths[j * 6 + i + 1]));
                     jump = max(jump, abs(depths[i * 6 + j] - depths[i * 6 + j + 6]));
                 }
-                float edge = high - low > _Threshold && jump > .5 * (high - low) ? 1 : 0;
+                float edge = jump > max(_Threshold, .5 * (high - low)) ? 1 : 0;
                 return float4(low, high, edge, 1);
             }
             ENDHLSL
@@ -178,7 +187,7 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
                 float2 index = floor(input.uv * _Grid);
                 float4 cell = Sample(_Cells, (index + .5) / _Grid);
                 float split = (cell.r + cell.g) * .5;
-                // In a cell on an edge, behind its nearer surface is at least its farther one.
+                // In a cell on an edge, behind its nearer surface is its farther one.
                 float4 own = float4(Sample(_CellColors, (index + .5) / _Grid).rgb, split);
                 if (cell.b > .5) {
                     float2 start = index * _CellSize, size = min(start + _CellSize, 1) - start;
@@ -190,7 +199,7 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
                         float depth = DepthOf(Sample(_Refined, tap));
                         if (depth < split) { farther += float4(Color(tap), 1); depthSum += depth; }
                     }
-                    own = float4(farther.rgb / farther.a, depthSum / farther.a);
+                    return float4(farther.rgb / farther.a, depthSum / farther.a);
                 }
                 // Rings from the next cell out, doubling, weighted steeply by distance: the nearest farther surface decides.
                 float4 sum = 0;
@@ -226,13 +235,23 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
             float2 _MeshCorners, _MeshSpacing; // corners across and down; their spacing in texture coordinates
             float _Margin;
             struct Varyings { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
+            float BackDepth(float2 uv) { return Sample(_Back, Mirror(uv)).a; }
             Varyings vert(uint id : SV_VertexID) {
                 uint quad = id / 6, columns = (uint)_MeshCorners.x - 1;
                 float2 corner = float2(quad % columns, quad / columns) + QuadCorner(id % 6);
                 float2 position = min(-_Margin + corner * _MeshSpacing, 1 + _Margin);
                 Varyings output;
                 output.uv = position;
-                output.position = Project(position, Sample(_Back, Mirror(position)).a, _Bias);
+                // Beyond the frame, the depth blurred as the color is (see Blurred).
+                float depth = BackDepth(position);
+                float2 outside = max(max(-position, position - 1), 0) * float2(_Aspect, 1);
+                float2 r = length(outside) * _EdgeBlur * float2(1 / _Aspect, 1);
+                if (r.y > 0)
+                    depth = (depth + BackDepth(position + r * float2(.5, 0)) + BackDepth(position - r * float2(.5, 0))
+                        + BackDepth(position + r * float2(0, .5)) + BackDepth(position - r * float2(0, .5))
+                        + BackDepth(position + r * float2(.7071, .7071)) + BackDepth(position - r * float2(.7071, .7071))
+                        + BackDepth(position + r * float2(.7071, -.7071)) + BackDepth(position - r * float2(.7071, -.7071))) / 9;
+                output.position = Project(position, depth, _Bias);
                 return output;
             }
             float3 _BlurScales; // texels of the blur pyramid's levels, in picture pixels
@@ -296,13 +315,10 @@ Shader "Hidden/NativeRuntimeRecorder/DepthView" {
                 float4 cell = CellAt(cellIndex);
                 float depth = DepthOf(Sample(_Refined, uv));
                 Varyings output;
-                output.split = -1;
-                if (cell.b > .5) {
-                    output.split = (cell.r + cell.g) * .5;
-                    float4 a = CellAt(corner - 1), b = CellAt(corner - float2(0, 1)), c = CellAt(corner - float2(1, 0)), d = CellAt(corner);
-                    float low = min(min(a.r, b.r), min(c.r, d.r)), high = max(max(a.g, b.g), max(c.g, d.g));
-                    if (depth < high - .15 * (high - low)) depth = high;
-                }
+                output.split = cell.b > .5 ? (cell.r + cell.g) * .5 : -1;
+                float4 a = CellAt(corner - 1), b = CellAt(corner - float2(0, 1)), c = CellAt(corner - float2(1, 0)), d = CellAt(corner);
+                float low = min(min(a.r, b.r), min(c.r, d.r)), high = max(max(a.g, b.g), max(c.g, d.g)), clearly = high - .15 * (high - low);
+                if (max(max(a.b, b.b), max(c.b, d.b)) > .5 && (cell.b > .5 || cell.g >= clearly) && depth < clearly) depth = high;
                 output.uv = uv;
                 output.position = Project(uv, depth, 0);
                 return output;

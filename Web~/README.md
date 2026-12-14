@@ -1,6 +1,6 @@
 # &lt;depth-video&gt;
 
-Plays [Native Runtime Recorder](https://github.com/TrevorSundberg/NativeRuntimeRecorder) recordings in 3D in the browser: with a recording's depth video (`Name.depth.webm`), the picture turns slightly with the pointer or with a phone's motion, like a 3D photo. Without one, it is an ordinary video. No dependencies; WebGL 1 and WebCodecs; about 27 KB minified.
+Plays [Native Runtime Recorder](https://github.com/TrevorSundberg/NativeRuntimeRecorder) recordings in 3D in the browser: with a recording's depth video (`Name.depth.webm`), the picture turns slightly with the pointer or with a phone's motion, like a 3D photo. Without one, it is an ordinary video. No dependencies; WebGL 1 and WebCodecs; about 48 KB minified.
 
 ```html
 <script type="module" src="depth-video.js"></script>
@@ -24,7 +24,7 @@ input.onchange = () => {
 };
 ```
 
-Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.2.0/native-runtime-recorder-depth-video-2.2.0.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
+Install from a release tarball (`npm install https://github.com/TrevorSundberg/NativeRuntimeRecorder/releases/download/v2.2.1/native-runtime-recorder-depth-video-2.2.1.tgz`), then `import "native-runtime-recorder-depth-video"`, which defines the element. The package also exports `DepthVideoElement`, `DepthTrack` (the depth decoder), `DepthRenderer` (the WebGL view), `readWebM` and the settings math, for players of your own.
 
 ## Behaviour
 
